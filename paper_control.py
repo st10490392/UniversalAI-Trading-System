@@ -2,6 +2,7 @@
 import threading
 from contextlib import asynccontextmanager
 import account_licenses as licenses
+from mobile_signals import router as mobile_signals_router
 import json
 import math
 import os
@@ -42,6 +43,7 @@ async def lifespan(app):
 
 app=FastAPI(title="UniversalAI account control",lifespan=lifespan)
 app.include_router(licenses.router)
+app.include_router(mobile_signals_router)
 
 @app.get("/health")
 def health():

@@ -69,3 +69,25 @@ def transaction(lock="licenses"):
         raw.commit()
     finally:
         raw.close()
+
+
+def read_mobile_engine(account):
+    """Read an existing engine without running writer initialization or locking code."""
+    if account != "verification_lab":
+        raise ValueError("Invalid mobile account")
+    url = os.getenv("DATABASE_URL", "").strip()
+    if url:
+        import psycopg
+        with psycopg.connect(url, connect_timeout=3, prepare_threshold=None) as connection:
+            connection.read_only = True  # psycopg starts BEGIN READ ONLY before SELECT
+            row = connection.execute(
+                "SELECT state FROM trading_control.engines WHERE account=%s", (account,)
+            ).fetchone()
+    else:
+        path = Path(os.getenv("PAPER_STATE_DB", Path(__file__).with_name("paper_state.db")))
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)
+        try:
+            row = connection.execute("SELECT state FROM engines WHERE account=?", (account,)).fetchone()
+        finally:
+            connection.close()
+    return row[0] if row else None
