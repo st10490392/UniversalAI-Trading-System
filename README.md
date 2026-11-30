@@ -149,6 +149,17 @@ Use separate terminal instances for different broker logins. The bridge checks t
 | Feed | POST /accounts/{account}/paper-intents | Submit an upstream strategy-confirmed id, symbol, strategy, side, stop and target |
 | Feed | POST /accounts/{account}/quotes or /accounts/{account}/bars/{symbol} | Publish verified broker quote/specification or closed market history |
 
+### Bridge roles
+
+`configure_bridge.py` asks for a role and writes `.bridge.env`; `start_mt5_bridge.bat` runs whatever role is configured. One deployment secret (`MOBILE_SIGNALS_SECRET`, also accepted as `EA_GATEWAY_SECRET`) serves the server-to-server surface; a user's bridge never holds it.
+
+| Role | Credential | Behaviour |
+|---|---|---|
+| `feed` | account feed token or the user's EA licence key | Feeds one account: quotes, closed bars and calendar for its own tracked symbols. |
+| `master` | owner gateway secret | One Deriv terminal broadcasts every tick and closed bar to all enrolled accounts through `/internal/ea/feed/quote` and `/internal/ea/feed/bars/{symbol}`; symbols come from `/internal/ea/feed-symbols`, so a newly provisioned account needs no redeploy. Accounts that do not track a symbol are skipped, not failed. |
+| `client` | the user's EA licence key | No market data. Polls `/accounts/{account}/execution-plan` with its own `MT5_LOGIN`/`MT5_SERVER` (any broker) and executes orders through the reconciling adapter, mapping canonical symbols to local broker names (`GER40`/`DE40`, `US100`/`NAS100`/`USTEC`) via `MT5_SYMBOL_MAP=GER40:Germany 40,US100:US Tech 100`.
+
+
 Send `Authorization: Bearer <account-role-token>`. Mobile clients can also poll `GET /accounts/{account}/alerts` for accepted signals, setup IDs, entry, stop, first milestone/target and shadow size. Read history for partial exits and status for the current stop.
 
 ### Strategy runner
@@ -190,10 +201,10 @@ Set a private `OWNER_MASTER_KEY` in the API environment. Send it as an Authoriza
 ### CodePhantom engine gateway
 
 The CodePhantom API is the only client of these endpoints. Set
-`EA_GATEWAY_SECRET` (32-128 characters, distinct from every other secret),
+`EA_GATEWAY_SECRET` or `MOBILE_SIGNALS_SECRET` (32-128 characters, distinct from every other secret),
 `APP_ENV` to `staging` or `production`, and optionally `EA_ENGINE_CONFIG`
 (paper profile template, default `config/family_demo_mt5.json`) and
-`EA_AI_GATE` (default `true`, requiring the AI reviewer to approve a candidate
+`EA_AI_GATE` (default `false`, opting a deployment into requiring the AI
 before a broker order). Account names are never hard-coded: the mobile
 projection reads `MOBILE_SIGNALS_ACCOUNT`, and gateway accounts are persisted
 in the control store with bearer-token digests rather than plaintext.
@@ -203,6 +214,10 @@ in the control store with bearer-token digests rather than plaintext.
 | POST /internal/ea/provision | Creates or re-syncs one isolated engine account for an MT5 login/server with its risk caps and `execution_mode: broker`. Returns the control/feed tokens once; only their digests are stored. Demo servers are required unless `ALLOW_REAL_ACCOUNTS=true`. Idempotent per account key. |
 | POST /internal/ea/accounts/{account}/commands/{command} | `PAUSE_TRADING`, `RESUME_TRADING` or `EMERGENCY_STOP`, requiring an active EA-scope licence bound to that account, login and server. Resuming never clears a daily-loss, drawdown or emergency lock. |
 | GET /internal/ea/accounts/{account}/telemetry | Balance, equity, floating P&L, daily-loss/drawdown percentages, engine lock, open positions, closed trade history, quote age and the enforced caps. `no-store`, and nothing is invented when state is missing. |
+| POST /internal/ea/feed/quote and /internal/ea/feed/bars/{symbol} | The master terminal's single feed: one tick or closed-bar batch is applied to every paper account, marking equity, enforcing exits, recording a heartbeat and producing each account's own signal. Accounts that do not track the symbol are reported as skipped. |
+| GET /internal/ea/feed-symbols and GET /internal/ea/accounts | The union of tracked symbols and every account's live summary, so a master terminal and the app discover new accounts without a redeploy. |
+| GET /internal/ea/accounts/{account}/execution-plan | The positions and caps a user's terminal executes against, authorized by the licence bound to that MT5 login/server; demo servers only unless `ALLOW_REAL_ACCOUNTS=true`, and empty while paused or locked. |
+
 
 
 | Owner request | Purpose |

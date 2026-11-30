@@ -61,6 +61,21 @@ def test_ea_registration_and_owner_reset(api):
     assert api.get("/accounts/desk/status",headers=h).status_code==403
 
 
+def test_local_broker_symbol_names_resolve():
+    """Any broker's own symbol spelling resolves, and an explicit map wins."""
+    m=Mock()
+    m.symbol_info.side_effect=lambda name:None
+    listed=lambda *names:[NS(name=n) for n in names]
+    m.symbols_get.side_effect=lambda:listed("GER40","DE40m","USTEC","Gold.m")
+    assert resolve_symbol(m,"Germany 40")=="GER40"
+    assert resolve_symbol(m,"US Tech 100")=="USTEC"
+    assert resolve_symbol(m,"XAUUSD")=="Gold.m"
+    assert resolve_symbol(m,"US Tech 100",{"US Tech 100":["US100"]})=="US100"
+    m.symbols_get.side_effect=lambda:listed("US100","NAS100","USTEC")
+    with pytest.raises(ValueError): resolve_symbol(m,"US Tech 100")
+    assert resolve_symbol(m,"US Tech 100",{"US Tech 100":["NAS100"]})=="NAS100"
+
+
 def test_mt5_real_gate_symbol_mapping_and_idempotent_entry(tmp_path,monkeypatch):
     monkeypatch.delenv("ALLOW_REAL_ACCOUNTS",raising=False)
     m=Mock(ACCOUNT_TRADE_MODE_DEMO=0,ORDER_TYPE_BUY=0,ORDER_TYPE_SELL=1,

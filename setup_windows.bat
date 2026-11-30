@@ -8,7 +8,7 @@ if not exist ".bridge-venv\Scripts\python.exe" (
 if not exist ".bridge.env" (
   ".bridge-venv\Scripts\python.exe" configure_bridge.py || goto :failed
 )
-echo Setup complete. Start the connected MT5 terminal and double-click start_mt5_bridge.bat.
+echo Setup complete. Choose a role in configure_bridge.py (feed, master or client), start the MT5 terminal and double-click start_mt5_bridge.bat.
 exit /b 0
 :failed
 echo Setup failed. Install 64-bit Python 3.12 with the py launcher and check the output above.

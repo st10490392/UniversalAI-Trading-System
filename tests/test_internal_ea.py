@@ -56,7 +56,7 @@ def test_provision_creates_isolated_account(gw):
     assert created["created"] is True and created["account"] == ACCOUNT
     assert created["control_token"].startswith("uai_ct_") and created["feed_token"].startswith("uai_ft_")
     assert created["caps"]["execution_mode"] == "broker"
-    assert created["caps"]["ai_gate_enforce"] is True
+    assert created["caps"]["ai_gate_enforce"] is False
     assert created["caps"]["daily_loss_cap_pct"] == 2.5 and created["caps"]["max_dd_cap_pct"] == 7.5
     # Tokens are shown exactly once.
     again = client.post("/internal/ea/provision", json=body(), headers=headers).json()
@@ -131,5 +131,77 @@ def test_telemetry_reports_broker_metrics(gw):
     assert dto["execution_mode"] == "broker" and dto["positions_count"] == 0 and dto["closed_trades_count"] == 0
     assert dto["login"] == LOGIN and dto["server"] == SERVER and dto["broker_execution_requested"] is False
     assert dto["quote_age_seconds"] is not None and dto["caps"]["risk_pct"] == 0.5
+    assert dto["last_heartbeat_at"] is not None and dto["heartbeat_age_seconds"] is not None
     assert client.get(f"/internal/ea/accounts/{ACCOUNT}/telemetry",
                       headers=headers).headers["cache-control"] == "no-store"
+
+
+def test_ai_gate_is_configurable(gw, monkeypatch):
+    path, client, headers = gw
+    created = client.post("/internal/ea/provision", json=body(account_key="ea_gated"), headers=headers).json()
+    assert created["caps"]["ai_gate_enforce"] is False
+    monkeypatch.setenv("EA_AI_GATE", "true")
+    assert client.post("/internal/ea/provision", json=body(account_key="ea_gated2"),
+                       headers=headers).json()["caps"]["ai_gate_enforce"] is True
+
+
+def test_execution_plan_requires_a_bound_licence_and_demo_server(gw):
+    path, client, headers = gw
+    client.post("/internal/ea/provision", json=body(), headers=headers)
+    plan = client.get(f"/internal/ea/accounts/{ACCOUNT}/execution-plan",
+                      params={"mt5_account_id": LOGIN, "mt5_server": SERVER}, headers=headers)
+    assert plan.status_code == 403
+    bind_license(path)
+    plan = client.get(f"/internal/ea/accounts/{ACCOUNT}/execution-plan",
+                      params={"mt5_account_id": LOGIN, "mt5_server": SERVER}, headers=headers)
+    assert plan.status_code == 200 and plan.json()["enabled"] is False and plan.json()["positions"] == []
+    assert client.get(f"/internal/ea/accounts/{ACCOUNT}/execution-plan",
+                      params={"mt5_account_id": LOGIN, "mt5_server": "Deriv-Live"}, headers=headers).status_code == 403
+    assert client.get(f"/internal/ea/accounts/{ACCOUNT}/execution-plan",
+                      params={"mt5_account_id": "999", "mt5_server": SERVER}, headers=headers).status_code == 403
+
+
+def test_execution_plan_executes_only_after_activation(gw):
+    path, client, headers = gw
+    client.post("/internal/ea/provision", json=body(), headers=headers)
+    bind_license(path)
+    with sqlite3.connect(path) as db:
+        state = json.loads(db.execute("SELECT state FROM engines WHERE account=?", (ACCOUNT,)).fetchone()[0])
+        state["registration"]["enabled"] = True
+        db.execute("UPDATE engines SET state=? WHERE account=?", (json.dumps(state), ACCOUNT))
+        db.commit()
+    plan = client.get(f"/internal/ea/accounts/{ACCOUNT}/execution-plan",
+                      params={"mt5_account_id": LOGIN, "mt5_server": SERVER}, headers=headers).json()
+    assert plan["enabled"] is True and plan["risk"]["max_dd_cap_pct"] == 7.5 and plan["symbols"]
+    assert client.post(f"/internal/ea/accounts/{ACCOUNT}/commands/PAUSE_TRADING", headers=headers).status_code == 200
+    assert client.get(f"/internal/ea/accounts/{ACCOUNT}/execution-plan",
+                      params={"mt5_account_id": LOGIN, "mt5_server": SERVER}, headers=headers).json()["enabled"] is False
+
+
+def test_master_feed_broadcasts_every_account(gw):
+    path, client, headers = gw
+    first = client.post("/internal/ea/provision", json=body(account_key="ea_one"), headers=headers).json()
+    second = client.post("/internal/ea/provision", json=body(account_key="ea_two",
+                                                             mt5_server="FTMO-Demo"), headers=headers).json()
+    assert client.get("/internal/ea/feed-symbols", headers=headers).json()["symbols"] == ["Germany 40", "US Tech 100"]
+    stamp = time.time()
+    r = client.post("/internal/ea/feed/quote", headers=headers,
+                    json=dict(symbol="Germany 40", timestamp=stamp, bid=25000.0, ask=25010.0,
+                              cash_per_price_unit=1.0, volume_min=0.01, volume_step=0.01, volume_max=10.0))
+    assert r.status_code == 200
+    assert {row["account"] for row in r.json()["applied"]} == {"ea_one", "ea_two"}
+    assert all(row["last_heartbeat_at"] == stamp for row in r.json()["applied"])
+    assert client.get("/internal/ea/accounts", headers=headers).json()["accounts"][0]["last_heartbeat_at"] == stamp
+    gold = client.post("/internal/ea/feed/quote", headers=headers,
+                       json=dict(symbol="Wall Street 30", timestamp=time.time(), bid=2600.0, ask=2601.0,
+                                 cash_per_price_unit=1.0, volume_min=0.01, volume_step=0.01, volume_max=10.0))
+    assert gold.json()["applied"] == [] and len(gold.json()["skipped"]) == 2
+    assert gold.json()["skipped"][0]["reason"] == "Untracked symbol"
+    assert {row["account"] for row in gold.json()["skipped"]} == {"ea_one", "ea_two"}
+    assert first["feed_token"] != second["feed_token"]
+    # Shadowed Gold setups still get marked equity, so the account can recover.
+    shadowed = client.post("/internal/ea/feed/quote", headers=headers,
+                           json=dict(symbol="XAUUSD", timestamp=time.time(), bid=2600.0, ask=2601.0,
+                                     cash_per_price_unit=1.0, volume_min=0.01, volume_step=0.01, volume_max=10.0))
+    assert {row["account"] for row in shadowed.json()["applied"]} == {"ea_one", "ea_two"}
+

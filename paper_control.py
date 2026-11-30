@@ -137,8 +137,12 @@ def calendar_pause(s,now):
 def authorize(role,scope="EA_ONLY"):
     def check(account:str,authorization:str=Header(default=""),x_device_id:str=Header(default="")):
         cfg=engine_registry.config(account) or {}
-        if role=="control" and authorization.startswith("Bearer uai_"):
-            licenses.licensed(authorization,x_device_id,scope,account)
+        # A bound EA licence is the client's own credential. It may publish its
+        # terminal's data and read its own execution plan, so it serves both
+        # roles; device identity and the MT5 binding are verified by
+        # licenses.licensed, and a SIGNALS_ONLY device is refused for both.
+        if authorization.startswith("Bearer uai_"):
+            licenses.licensed(authorization,x_device_id,scope if role=="control" else "EA_ONLY",account)
             if not cfg: raise HTTPException(403,"Unknown engine account")
             return cfg
         if not engine_registry.token_valid(cfg,role,authorization):
@@ -216,9 +220,9 @@ def rollover(s,now):
         if s["locked"]=="DAILY_LOSS": s["locked"]=None
 
 
-@app.post("/accounts/{account}/quotes")
-def quote(account:str,q:Quote,cfg=Depends(feed)):
-    now=time.time()
+def ingest_quote(account:str,q:Quote,cfg,now:float|None=None):
+    """Apply one broker quote: mark equity, enforce exits and record the heartbeat."""
+    now=time.time() if now is None else now
     if not 0<=now-q.timestamp<=30: raise HTTPException(422,"Stale or future quote")
     with state(account,cfg) as s:
         tracked={x["symbol"] for x in s["config"]["setups"]}
@@ -226,6 +230,7 @@ def quote(account:str,q:Quote,cfg=Depends(feed)):
         if q.timestamp<s["quotes"].get(q.symbol,{}).get("timestamp",0): raise HTTPException(409,"Older quote")
         rollover(s,now)
         s["quotes"][q.symbol]=q.model_dump()
+        s["heartbeat_at"]=q.timestamp
         risk(s,now)
         for p in s["positions"][:]:
             if p["symbol"]!=q.symbol: continue
@@ -247,7 +252,12 @@ def quote(account:str,q:Quote,cfg=Depends(feed)):
                 p["partial_at"]=now
             elif p.get("exit_rule") not in ("partialtrail","be") and (q.bid>=p["target"] if buy else q.ask<=p["target"]):
                 close(s,p,"TARGET",now)
-        return {"equity":equity(s),"locked":s["locked"]}
+        return {"equity":equity(s),"locked":s["locked"],"last_heartbeat_at":s.get("heartbeat_at")}
+
+
+@app.post("/accounts/{account}/quotes")
+def quote(account:str,q:Quote,cfg=Depends(feed)):
+    return ingest_quote(account,q,cfg)
 
 
 @app.post("/accounts/{account}/calendar")
@@ -282,7 +292,8 @@ def admit(s,intent,now,rule=None,ai=None):
     if setup and s["used"].get(key,0)>=setup["max_trades_per_session"]: reason="Session limit"
     bias=s["bias"].get(intent.symbol,{})
     if now-bias.get("as_of",0)>300 or bias.get("direction")!=("BULLISH" if intent.side=="BUY" else "BEARISH"): reason="Missing or conflicting market bias"
-    if setup and setup.get("id") in {"XAUUSD_ORB","XAUUSD_EMA_VWAP","GER40_EMA_VWAP"} and c.get("ai_gate_enforce",False) and (not ai or ai["decision"]!="APPROVE"):
+    # Enforced per account: every enabled setup needs an approving verdict.
+    if setup and c.get("ai_gate_enforce",False) and (not ai or ai["decision"]!="APPROVE"):
         reason="AI veto or unavailable"
     if reason: return {"command":"WAIT","reason":reason}
     buy=intent.side=="BUY"; entry=q["ask" if buy else "bid"]
@@ -312,6 +323,7 @@ def status(account:str,cfg=Depends(control)):
         return dict(paper_mode=True,broker_execution_requested=bool(s.get("registration",{}).get("enabled")),profile=s["profile"],config=s["config"],balance=s["balance"],equity=equity(s),
                     floating_pnl=equity(s)-s["balance"],daily_loss_pct=daily,drawdown_pct=dd,locked=s["locked"],
                     news_pause=calendar_pause(s,now),positions=s["positions"],
+                    last_heartbeat_at=s.get("heartbeat_at"),closed_trades=len(s["history"]),
                     quote_times={k:v["timestamp"] for k,v in s["quotes"].items()})
 
 
@@ -380,6 +392,16 @@ def admit_reviewed_candidate(s,symbol,setup,side,stop,end,snapshot,review_id,ass
 
 @app.post("/accounts/{account}/bars/{symbol}")
 def update_bias(account:str,symbol:str,bars:HistoryBars,cfg=Depends(feed)):
+    return ingest_bias(account,symbol,bars,cfg)
+
+
+def ingest_bias(account:str,symbol:str,bars:HistoryBars,cfg,review:bool=True):
+    """Record closed-bar bias and admit deterministic candidates for one account.
+
+    `review=False` is the master-feed broadcast path: no model I/O, so one
+    Deriv feed can serve every enrolled account without multiplying API calls.
+    Candidates still obey sessions, bias agreement, risk caps and the AI gate.
+    """
     import pandas as pd
     from paper_bias import describe,commentary
     with state(account,cfg) as s:
@@ -420,8 +442,18 @@ def update_bias(account:str,symbol:str,bars:HistoryBars,cfg=Depends(feed)):
                  "calendar_covered":cal.get("start",now+1)<=now-900 and cal.get("end",0)>=now+900,
                  "upcoming_events":[e for e in cal.get("events",[]) if now-900<=e["timestamp"]<=now+14400
                                     and e["currency"].upper() in ("USD","EUR") and e["impact"].lower()=="high"]}
+    if not review:
+        admitted=0
+        for setup,side,stop,end in pending:
+            review_id=f"{symbol}/{setup['strategy']}/{end}"
+            with state(account,cfg) as s:
+                # A gated account needs a model verdict; a broadcast has none.
+                if s["config"].get("ai_gate_enforce",False): continue
+                admit_reviewed_candidate(s,symbol,setup,side,stop,end,snapshot,review_id)
+                admitted+=any(p["id"]==review_id for p in s["positions"])
+        return {"accepted":True,"reviewed":False,"candidates":len(pending),"admitted":admitted}
     # Model I/O must never hold the transaction used to mark equity or flatten.
-    from signal_ai import review
+    from signal_ai import review as review_candidate
     latest=None
     for setup,side,stop,end in pending:
         review_id=f"{symbol}/{setup['strategy']}/{end}"
@@ -430,7 +462,7 @@ def update_bias(account:str,symbol:str,bars:HistoryBars,cfg=Depends(feed)):
             enforced=s["config"].get("ai_gate_enforce",False)
             if not enforced:
                 admit_reviewed_candidate(s,symbol,setup,side,stop,end,snapshot,review_id)
-        assessment=review({**context,"candidate":{"id":setup.get("id"),"side":"BUY" if side==1 else "SELL",
+        assessment=review_candidate({**context,"candidate":{"id":setup.get("id"),"side":"BUY" if side==1 else "SELL",
                                                     "stop":stop,"signal_close":end,"profile":setup["profile"]}})
         latest=assessment
         with state(account,cfg) as s:
@@ -441,11 +473,11 @@ def update_bias(account:str,symbol:str,bars:HistoryBars,cfg=Depends(feed)):
             del reviews[:-200]
             if enforced:
                 admit_reviewed_candidate(s,symbol,setup,side,stop,end,snapshot,review_id,assessment)
-    note=latest or (review(context) if os.getenv("AI_API_KEY") else commentary(snapshot))
+    note=latest or (review_candidate(context) if os.getenv("AI_API_KEY") else commentary(snapshot))
     if note:
         with state(account,cfg) as s:
             if s["bias"][symbol]["as_of"]==snapshot["as_of"]: s["bias"][symbol]["ai"]=note
-    return {"accepted":True}
+    return {"accepted":True,"reviewed":True}
 
 
 @app.get("/market-bias")

@@ -13,16 +13,27 @@ def real_allowed():
     return os.getenv("ALLOW_REAL_ACCOUNTS","").lower()=="true"
 
 
-def resolve_symbol(mt,name):
-    direct=mt.symbol_info(name)
-    if direct: return direct.name
-    aliases={"XAUUSD":["XAUUSD","Gold"],"Germany 40":["Germany 40","GER40","DE40"],
-             "Wall Street 30":["US30","DJ30"],"US Tech 100":["US100","NAS100"]}
-    keys=[name,*aliases.get(name,[])]
-    names=[s.name for s in (mt.symbols_get() or ())]
-    exact=[n for n in names if n.casefold() in {a.casefold() for a in keys}]
-    options=exact or [n for n in names if any(re.fullmatch(re.escape(a)+r"(?:[._-][A-Za-z0-9]+|m|pro|micro|cash)",n,re.I) for a in keys)]
-    if len(options)!=1: raise ValueError("Unavailable or ambiguous broker symbol: "+name)
+def resolve_symbol(mt, name, overrides=None):
+    """Canonical engine symbol -> the name this broker actually lists.
+
+    `overrides` maps an engine symbol to the local broker names, so a client
+    terminal listing GER40/DE40 or US100/NAS100/USTEC resolves without edits.
+    """
+    direct = mt.symbol_info(name)
+    if direct:
+        return direct.name
+    override = (overrides or {}).get(name)
+    aliases = {"XAUUSD": ["XAUUSD", "Gold"], "Germany 40": ["Germany 40", "GER40", "DE40", "GER40m", "DE40m"],
+               "Wall Street 30": ["US30", "DJ30", "WallStreet30"],
+               "US Tech 100": ["US100", "NAS100", "USTEC", "US100m", "NAS100m"]}
+    # An explicit map is authoritative: it removes ambiguity when a broker
+    # lists several aliases of the same instrument.
+    keys = [name, *override] if override else [name, *aliases.get(name, [])]
+    names = [s.name for s in (mt.symbols_get() or ())]
+    exact = [n for n in names if n.casefold() in {a.casefold() for a in keys}]
+    options = exact or [n for n in names if any(re.fullmatch(re.escape(a) + r"(?:[._-][A-Za-z0-9]+|m|pro|micro|cash)", n, re.I) for a in keys)]
+    if len(options) != 1:
+        raise ValueError("Unavailable or ambiguous broker symbol: " + name)
     return options[0]
 
 
@@ -31,8 +42,10 @@ def floor_volume(value,step):
 
 
 class Adapter:
-    def __init__(self,mt,login,server,journal):
+    def __init__(self,mt,login,server,journal,symbol_map=None):
         self.mt,self.login,self.server=mt,str(login),server
+        # Local broker names for canonical engine symbols, e.g. {"Germany 40":["GER40"]}.
+        self.symbol_map=dict(symbol_map or {})
         self.magic=int(hashlib.sha256((self.login+"@"+server).encode()).hexdigest()[:12],16)
         self.db=sqlite3.connect(journal)
         self.db.execute("CREATE TABLE IF NOT EXISTS attempts(magic INTEGER,id TEXT,tag TEXT,lots REAL,PRIMARY KEY(magic,id))")
@@ -112,7 +125,7 @@ class Adapter:
         for key,p in wanted.items():
             if not 0<=time.time()-p["opened_at"]<=20 or p.get("partial"): continue
             if self.db.execute("SELECT 1 FROM attempts WHERE magic=? AND id=?",(self.magic,key)).fetchone(): continue
-            symbol=resolve_symbol(m,p["symbol"])
+            symbol=resolve_symbol(m,p["symbol"],self.symbol_map)
             if not m.symbol_select(symbol,True): continue
             current=m.positions_get(symbol=symbol)
             if current is None or current: continue

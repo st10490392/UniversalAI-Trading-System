@@ -66,8 +66,10 @@ async def verified_lab(request: Request):
             or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", secret)):
         fail(503)
     # Reject reuse of other server credentials, including dynamically named
-    # account tokens regardless of their variable names.
-    if any(v == secret for k, v in os.environ.items() if k != "MOBILE_SIGNALS_SECRET"):
+    # account tokens regardless of their variable names. The internal
+    # server-to-server secret may serve both the projection and the EA gateway.
+    if any(v == secret for k, v in os.environ.items()
+           if k not in ("MOBILE_SIGNALS_SECRET", "EA_GATEWAY_SECRET")):
         fail(503)
     try:
         registry = json.loads(os.environ.get("PAPER_ACCOUNTS_JSON", "{}"))
