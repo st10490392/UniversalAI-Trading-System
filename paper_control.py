@@ -3,10 +3,12 @@ import threading
 from contextlib import asynccontextmanager
 import account_licenses as licenses
 from mobile_signals import router as mobile_signals_router
+import engine_registry
+from internal_ea import router as internal_ea_router
+
 import json
 import math
 import os
-import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -44,6 +46,7 @@ async def lifespan(app):
 app=FastAPI(title="UniversalAI account control",lifespan=lifespan)
 app.include_router(licenses.router)
 app.include_router(mobile_signals_router)
+app.include_router(internal_ea_router)
 
 @app.get("/health")
 def health():
@@ -133,15 +136,12 @@ def calendar_pause(s,now):
 
 def authorize(role,scope="EA_ONLY"):
     def check(account:str,authorization:str=Header(default=""),x_device_id:str=Header(default="")):
-        registry=json.loads(os.getenv("PAPER_ACCOUNTS_JSON","{}"))
-        cfg=registry.get(account,{})
+        cfg=engine_registry.config(account) or {}
         if role=="control" and authorization.startswith("Bearer uai_"):
             licenses.licensed(authorization,x_device_id,scope,account)
             if not cfg: raise HTTPException(403,"Unknown engine account")
             return cfg
-        token=os.getenv(cfg.get(role+"_token_env",""),"")
-        tokens=[os.getenv(v.get(k,""),"") for v in registry.values() for k in ("control_token_env","feed_token_env")]
-        if not token or tokens.count(token)!=1 or not secrets.compare_digest(authorization.encode(),("Bearer "+token).encode()):
+        if not engine_registry.token_valid(cfg,role,authorization):
             raise HTTPException(401,"Invalid account token")
         return cfg
     return check
@@ -501,7 +501,7 @@ def register_ea(data:Registration,authorization:str=Header(default=""),x_device_
         raise HTTPException(403,"Bound MT5 account mismatch")
     if data.demo_live_execution and "demo" not in data.mt5_server.lower() and not real_allowed():
         raise HTTPException(403,"Demo server required")
-    cfg=json.loads(os.getenv("PAPER_ACCOUNTS_JSON","{}")).get(r["account"])
+    cfg=engine_registry.config(r["account"])
     if not cfg: raise HTTPException(403,"Engine account unavailable")
     with state(r["account"],cfg) as s:
         c=s["config"]

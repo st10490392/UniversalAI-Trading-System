@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from control_storage import read_mobile_engine
+import engine_registry
 
 router = APIRouter()
 SYMBOLS = ("XAUUSD", "Germany 40")
@@ -58,9 +59,10 @@ def project(state, now):
 
 
 async def verified_lab(request: Request):
-    account = os.getenv("MOBILE_SIGNALS_ACCOUNT")
+    account = os.getenv("MOBILE_SIGNALS_ACCOUNT", "")
     secret = os.getenv("MOBILE_SIGNALS_SECRET", "")
-    if (os.getenv("APP_ENV") != "staging" or account != "verification_lab"
+    if (os.getenv("APP_ENV") not in ("staging", "production")
+            or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", account)
             or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", secret)):
         fail(503)
     # Reject reuse of other server credentials, including dynamically named
@@ -71,6 +73,10 @@ async def verified_lab(request: Request):
         registry = json.loads(os.environ.get("PAPER_ACCOUNTS_JSON", "{}"))
         if any(cfg.get(role) == "MOBILE_SIGNALS_SECRET" for cfg in registry.values()
                for role in ("control_token_env", "feed_token_env")):
+            fail(503)
+        digests = [v.get("control_digest") for v in engine_registry.provisioned().values()] + \
+                  [v.get("feed_digest") for v in engine_registry.provisioned().values()]
+        if engine_registry.digest(secret) in digests:
             fail(503)
     except (AttributeError, ValueError):
         fail(503)

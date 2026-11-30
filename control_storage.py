@@ -1,6 +1,8 @@
 """Transactional paper/control storage. MT5 attempt journals stay on the terminal host."""
 from contextlib import contextmanager
 import os
+import re
+
 from pathlib import Path
 import sqlite3
 import threading
@@ -11,6 +13,8 @@ CREATE TABLE IF NOT EXISTS mobile_license(id TEXT PRIMARY KEY,digest TEXT UNIQUE
  account TEXT NOT NULL,scope TEXT NOT NULL,expires DOUBLE PRECISION,revoked INTEGER DEFAULT 0,
  device TEXT,login TEXT,server TEXT,generation INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS push_device(license TEXT PRIMARY KEY,token TEXT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS ea_gateway(account TEXT PRIMARY KEY,config TEXT NOT NULL,login TEXT,server TEXT,
+ label TEXT,control_digest TEXT UNIQUE,feed_digest TEXT UNIQUE,created DOUBLE PRECISION);
 CREATE TABLE IF NOT EXISTS alert_event(seq INTEGER PRIMARY KEY,account TEXT,alert_id TEXT,payload TEXT,
  UNIQUE(account,alert_id));
 CREATE TABLE IF NOT EXISTS push_delivery(event BIGINT,license TEXT,generation INTEGER,
@@ -73,7 +77,8 @@ def transaction(lock="licenses"):
 
 def read_mobile_engine(account):
     """Read an existing engine without running writer initialization or locking code."""
-    if account != "verification_lab":
+    expected = os.getenv("MOBILE_SIGNALS_ACCOUNT", "")
+    if account != expected or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", account):
         raise ValueError("Invalid mobile account")
     url = os.getenv("DATABASE_URL", "").strip()
     if url:

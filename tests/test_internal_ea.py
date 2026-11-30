@@ -1,0 +1,135 @@
+"""Server-to-server EA gateway: provisioning, commands and telemetry."""
+import json
+import sqlite3
+import time
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+import paper_control
+
+SECRET = "ea_gateway_secret_" + "x" * 32
+ACCOUNT = "ea_client_1"
+LOGIN = "1234567"
+SERVER = "Deriv-Demo"
+
+
+@pytest.fixture
+def gw(monkeypatch, tmp_path):
+    path = tmp_path / "paper.db"
+    monkeypatch.setenv("APP_ENV", "staging")
+    monkeypatch.setenv("EA_GATEWAY_SECRET", SECRET)
+    monkeypatch.setenv("PAPER_STATE_DB", str(path))
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("ALLOW_REAL_ACCOUNTS", "false")
+    monkeypatch.delenv("PAPER_ACCOUNTS_JSON", raising=False)
+    app = FastAPI()
+    app.include_router(paper_control.internal_ea_router)
+    app.include_router(paper_control.app.router)
+    return path, TestClient(app), {"Authorization": "Bearer " + SECRET}
+
+
+def body(**over):
+    payload = dict(account_key=ACCOUNT, account_label="Client demo", mt5_account_id=LOGIN,
+                   mt5_server=SERVER, platform="MT5", execution_mode="broker",
+                   risk_mode="percent", risk_value=0.5, daily_loss_cap_pct=2.5,
+                   max_dd_cap_pct=7.5, starting_balance=100000)
+    payload.update(over)
+    return payload
+
+
+def bind_license(path, scope="EA_ONLY"):
+    with sqlite3.connect(path) as db:
+        db.executescript(paper_control.control_storage.SCHEMA)
+        db.execute("INSERT INTO mobile_license(id,digest,account,scope,expires,revoked,device,login,server,generation)"
+                   " VALUES(?,?,?,?,?,0,?,?,?,0)",
+                   ("lic1", "digest1", ACCOUNT, scope, time.time() + 3600, "dev1", LOGIN, SERVER, 0))
+        db.commit()
+
+
+def test_provision_creates_isolated_account(gw):
+    path, client, headers = gw
+    r = client.post("/internal/ea/provision", json=body(), headers=headers)
+    assert r.status_code == 200
+    created = r.json()
+    assert created["created"] is True and created["account"] == ACCOUNT
+    assert created["control_token"].startswith("uai_ct_") and created["feed_token"].startswith("uai_ft_")
+    assert created["caps"]["execution_mode"] == "broker"
+    assert created["caps"]["ai_gate_enforce"] is True
+    assert created["caps"]["daily_loss_cap_pct"] == 2.5 and created["caps"]["max_dd_cap_pct"] == 7.5
+    # Tokens are shown exactly once.
+    again = client.post("/internal/ea/provision", json=body(), headers=headers).json()
+    assert again["created"] is False and "control_token" not in again
+    with sqlite3.connect(path) as db:
+        state = json.loads(db.execute("SELECT state FROM engines WHERE account=?", (ACCOUNT,)).fetchone()[0])
+        row = db.execute("SELECT control_digest,feed_digest FROM ea_gateway WHERE account=?", (ACCOUNT,)).fetchone()
+    assert state["config"]["execution_mode"] == "broker" and state["config"]["paper_mode"] is True
+    assert state["registration"]["login"] == LOGIN and state["registration"]["enabled"] is False
+    assert row["control_digest"] != row["feed_digest"]
+
+
+
+def test_provision_requires_the_gateway_secret(gw):
+    path, client, headers = gw
+    assert client.post("/internal/ea/provision", json=body()).status_code == 401
+    assert client.post("/internal/ea/provision", json=body(),
+                       headers={"Authorization": "Bearer nope"}).status_code == 401
+
+
+def test_provision_refuses_a_live_server_without_the_flag(gw):
+    path, client, headers = gw
+    assert client.post("/internal/ea/provision", json=body(mt5_server="Deriv-Live"),
+                       headers=headers).status_code == 403
+
+
+def test_commands_require_an_active_bound_licence(gw):
+    path, client, headers = gw
+    client.post("/internal/ea/provision", json=body(), headers=headers)
+    assert client.post(f"/internal/ea/accounts/{ACCOUNT}/commands/PAUSE_TRADING", headers=headers).status_code == 403
+    bind_license(path)
+    assert client.post(f"/internal/ea/accounts/{ACCOUNT}/commands/PAUSE_TRADING", headers=headers).status_code == 200
+    assert client.post(f"/internal/ea/accounts/{ACCOUNT}/commands/RESUME_TRADING", headers=headers).status_code == 200
+
+
+
+def test_missing_secret_fails_closed(gw, monkeypatch):
+    path, client, headers = gw
+    monkeypatch.setenv("EA_GATEWAY_SECRET", "")
+    assert client.post("/internal/ea/provision", json=body(), headers=headers).status_code == 503
+    assert client.get(f"/internal/ea/accounts/{ACCOUNT}/telemetry", headers=headers).status_code == 503
+
+
+def test_resume_never_clears_a_risk_cap_lock(gw):
+    path, client, headers = gw
+    client.post("/internal/ea/provision", json=body(), headers=headers)
+    bind_license(path)
+    with sqlite3.connect(path) as db:
+        state = json.loads(db.execute("SELECT state FROM engines WHERE account=?", (ACCOUNT,)).fetchone()[0])
+        state["locked"] = "MAX_DRAWDOWN"
+        db.execute("UPDATE engines SET state=? WHERE account=?", (json.dumps(state), ACCOUNT))
+        db.commit()
+    assert client.post(f"/internal/ea/accounts/{ACCOUNT}/commands/RESUME_TRADING", headers=headers).status_code == 409
+    assert client.post(f"/internal/ea/accounts/{ACCOUNT}/commands/EMERGENCY_STOP", headers=headers).status_code == 200
+    assert client.post(f"/internal/ea/accounts/{ACCOUNT}/commands/RESUME_TRADING", headers=headers).status_code == 409
+
+
+def test_telemetry_reports_broker_metrics(gw):
+    path, client, headers = gw
+    created = client.post("/internal/ea/provision", json=body(), headers=headers).json()
+    bind_license(path)
+    feed = {"Authorization": "Bearer " + created["feed_token"]}
+    client.post(f"/accounts/{ACCOUNT}/quotes", headers=feed,
+                json=dict(symbol="Germany 40", timestamp=time.time(), bid=25000.0, ask=25010.0,
+                          cash_per_price_unit=1.0, volume_min=0.01, volume_step=0.01, volume_max=10.0))
+    control = {"Authorization": "Bearer " + created["control_token"]}
+    assert client.get(f"/accounts/{ACCOUNT}/status", headers=control).status_code == 200
+    r = client.get(f"/internal/ea/accounts/{ACCOUNT}/telemetry", headers=headers)
+    assert r.status_code == 200
+    dto = r.json()
+    assert dto["balance"] == 100000 and dto["equity"] == 100000 and dto["floating_pnl"] == 0
+    assert dto["execution_mode"] == "broker" and dto["positions_count"] == 0 and dto["closed_trades_count"] == 0
+    assert dto["login"] == LOGIN and dto["server"] == SERVER and dto["broker_execution_requested"] is False
+    assert dto["quote_age_seconds"] is not None and dto["caps"]["risk_pct"] == 0.5
+    assert client.get(f"/internal/ea/accounts/{ACCOUNT}/telemetry",
+                      headers=headers).headers["cache-control"] == "no-store"

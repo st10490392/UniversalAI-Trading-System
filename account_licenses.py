@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 router=APIRouter()
 from control_storage import transaction as store
+import engine_registry
 
 
 def owner(authorization:str=Header(default="")):
@@ -41,7 +42,7 @@ def public(row):
 
 @router.post("/admin/licenses",dependencies=[Depends(owner)])
 def issue(data:Issue):
-    if data.account not in json.loads(os.getenv("PAPER_ACCOUNTS_JSON","{}")):
+    if data.account not in engine_registry.accounts():
         raise HTTPException(422,"Unknown engine account")
     if data.expires_at and (not data.expires_at.tzinfo or data.expires_at.timestamp()<=time.time()):
         raise HTTPException(422,"Expiration must be future and timezone-aware")

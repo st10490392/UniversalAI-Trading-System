@@ -136,7 +136,7 @@ Run one market-data process per account/terminal:
 python paper_mt5_bridge.py --account desk1 --terminal "C:\path\terminal64.exe" --login DEMO_LOGIN --server DEMO_SERVER --feed-token-env DESK1_FEED_TOKEN
 ```
 
-Use separate terminal instances for different broker logins. The bridge checks the login and server, polls for changed ticks every 250 ms, and periodically sends closed MT5 bars. AI calls run outside the tick-processing and SQLite risk transactions. With no usable LLM response, the bias endpoint still returns deterministic alignment and sets AI commentary to null. Session levels use observed M15 candles during fixed UTC Asia 00–06, London 07–13 and NY 13–17 windows. The terminal supplies the H4 and daily candle boundaries.
+Use separate terminal instances for different broker logins. The bridge checks the login and server, polls for changed ticks every 250 ms, and periodically sends closed MT5 bars. AI calls run outside the tick-processing and SQLite risk transactions. With no usable LLM response, the bias endpoint still returns deterministic alignment and sets AI commentary to null. Session levels use observed M15 candles during fixed UTC Asia 00ï¿½06, London 07ï¿½13 and NY 13ï¿½17 windows. The terminal supplies the H4 and daily candle boundaries.
 
 | Role | Request | Purpose |
 |---|---|---|
@@ -185,7 +185,25 @@ Daily limits use UTC day-opening marked equity. Total drawdown uses peak marked 
 
 Run the mobile API with `python -m uvicorn paper_control:app --host 127.0.0.1 --port 8010`. Use HTTPS for remote clients. This mobile license store shares the paper-account SQLite database and transaction boundary. Legacy brain/EA licenses belong to the separate brain service.
 
-Set a private `OWNER_MASTER_KEY` in the API environment. Send it as an Authorization bearer token only to the owner endpoints. In `PAPER_ACCOUNTS_JSON`, provision the engine account/profile and bridge feed-token environment variable first. A license is issued for that specific engine account. Keep owner, bridge and any legacy control tokens off licensed client devices.
+Set a private `OWNER_MASTER_KEY` in the API environment. Send it as an Authorization bearer token only to the owner endpoints. In `PAPER_ACCOUNTS_JSON`, provision the engine account/profile and bridge feed-token environment variable first. A license is issued for that specific engine account. Keep owner, bridge and any legacy control tokens off licensed client devices. Licenses may also be issued for accounts provisioned dynamically by the CodePhantom gateway below.
+
+### CodePhantom engine gateway
+
+The CodePhantom API is the only client of these endpoints. Set
+`EA_GATEWAY_SECRET` (32-128 characters, distinct from every other secret),
+`APP_ENV` to `staging` or `production`, and optionally `EA_ENGINE_CONFIG`
+(paper profile template, default `config/family_demo_mt5.json`) and
+`EA_AI_GATE` (default `true`, requiring the AI reviewer to approve a candidate
+before a broker order). Account names are never hard-coded: the mobile
+projection reads `MOBILE_SIGNALS_ACCOUNT`, and gateway accounts are persisted
+in the control store with bearer-token digests rather than plaintext.
+
+| Gateway request | Purpose |
+|---|---|
+| POST /internal/ea/provision | Creates or re-syncs one isolated engine account for an MT5 login/server with its risk caps and `execution_mode: broker`. Returns the control/feed tokens once; only their digests are stored. Demo servers are required unless `ALLOW_REAL_ACCOUNTS=true`. Idempotent per account key. |
+| POST /internal/ea/accounts/{account}/commands/{command} | `PAUSE_TRADING`, `RESUME_TRADING` or `EMERGENCY_STOP`, requiring an active EA-scope licence bound to that account, login and server. Resuming never clears a daily-loss, drawdown or emergency lock. |
+| GET /internal/ea/accounts/{account}/telemetry | Balance, equity, floating P&L, daily-loss/drawdown percentages, engine lock, open positions, closed trade history, quote age and the enforced caps. `no-store`, and nothing is invented when state is missing. |
+
 
 | Owner request | Purpose |
 |---|---|
@@ -219,6 +237,7 @@ Register a signal-capable activated device via `POST /notifications/register-dev
 
 3. Deploy and generate a Railway HTTPS domain. Open `/health` and check for `{"status":"ok"}`. Use this domain as the mobile API base URL. The container listens on Railway's assigned PORT. Licenses, bindings, engine state (including history), alerts and push deliveries are stored in Postgres. Reuse the same database across deployments. Local runs without DATABASE_URL use SQLite. Switching databases starts a separate store. Existing SQLite records require a separate migration.
 4. For AI reviews set `AI_API_KEY`, `AI_BASE_URL` (OpenAI-compatible API root), and `AI_MODEL` on Railway. For Groq use `https://api.groq.com/openai/v1` and `openai/gpt-oss-20b`. The three portfolio setups supply technical context, available ATR and calendar data. GET `/market-bias?account=desk1` includes commentary with fresh market data. GET `/accounts/desk1/ai-reviews` returns recent candidate reviews using signal credentials. Shadow mode records verdicts. To require approval, PATCH `/accounts/desk1/settings` with `{"ai_gate_enforce":true}` using control credentials. A veto or unavailable reviewer then blocks the candidate. The deterministic risk and session checks still apply.
+5. Set the deployment variables that select accounts by name rather than code: `MOBILE_SIGNALS_ACCOUNT` plus `MOBILE_SIGNALS_SECRET` for the server-to-server signal projection, and `EA_GATEWAY_SECRET` for the CodePhantom engine gateway (see the gateway section above). Staging and production use identical variable names and validation; only the values differ. No account name is hard-coded in the service, so an additional account needs variables and rows, not a code change.
 
 ### Connect a Windows MT5 terminal
 
