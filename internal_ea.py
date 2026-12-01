@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from control_storage import transaction
-from engine_registry import ACCOUNT_KEY, accounts as registry_accounts, config as account_config, digest, provisioned
+from engine_registry import ACCOUNT_KEY, accounts as registry_accounts, config as account_config, digest, provisioned, provisioned_digests
 
 router = APIRouter()
 NO_STORE = {"Cache-Control": "no-store"}
@@ -55,7 +55,7 @@ def verified_gateway(authorization: str = Header(default="")):
     # account role credential or another service secret.
     if any(v == secret for k, v in os.environ.items() if k not in INTERNAL_SECRET_NAMES and v):
         fail(503)
-    digest_used = [v.get("control_digest") for v in provisioned().values()] + [v.get("feed_digest") for v in provisioned().values()]
+    digest_used = provisioned_digests()
     if digest(secret) in digest_used:
         fail(503)
     if not hmac.compare_digest(authorization.encode(), ("Bearer " + secret).encode()):

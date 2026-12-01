@@ -23,6 +23,9 @@ from dotenv import load_dotenv
 
 ROOT=Path(__file__).resolve().parent
 load_dotenv(ROOT/".env",override=False)
+# Fallback bars a strategy needs when a profile omits `signal_timeframes`.
+# Candidates are driven by the account config, never by a fixed setup list.
+DEFAULT_SIGNAL_TIMEFRAMES={"Session ORB":"M5","EMA VWAP":"M15"}
 @asynccontextmanager
 async def lifespan(app):
     with licenses.store(): pass
@@ -137,6 +140,10 @@ def calendar_pause(s,now):
 def authorize(role,scope="EA_ONLY"):
     def check(account:str,authorization:str=Header(default=""),x_device_id:str=Header(default="")):
         cfg=engine_registry.config(account) or {}
+        # Gateway-provisioned accounts authenticate with their own control/feed
+        # credentials (stored as digests), not with a device licence.
+        if cfg.get("provisioned") and engine_registry.token_valid(cfg,role,authorization):
+            return cfg
         # A bound EA licence is the client's own credential. It may publish its
         # terminal's data and read its own execution plan, so it serves both
         # roles; device identity and the MT5 binding are verified by
@@ -274,6 +281,18 @@ def enter(account:str,intent:Intent,cfg=Depends(feed)):
         return admit(s,intent,now)
 
 
+def required_frames(config,symbol):
+    """Closed bars a candidate needs for this account, from its own config.
+
+    Derived from the enabled setups for `symbol` and the profile's
+    `signal_timeframes`, so a two-setup book (GER40 + US Tech 100 EMA VWAP)
+    needs H1 + M15 and a re-enabled Gold ORB adds M5. No hard-coded setup ids.
+    """
+    timeframes=config.get("signal_timeframes") or DEFAULT_SIGNAL_TIMEFRAMES
+    return {"H1"}|{timeframes.get(v["strategy"],"M15")
+                   for v in config["setups"] if v["symbol"]==symbol and v["enabled"]}
+
+
 def admit(s,intent,now,rule=None,ai=None):
     rollover(s,now)
     risk(s,now)
@@ -292,7 +311,8 @@ def admit(s,intent,now,rule=None,ai=None):
     if setup and s["used"].get(key,0)>=setup["max_trades_per_session"]: reason="Session limit"
     bias=s["bias"].get(intent.symbol,{})
     if now-bias.get("as_of",0)>300 or bias.get("direction")!=("BULLISH" if intent.side=="BUY" else "BEARISH"): reason="Missing or conflicting market bias"
-    # Enforced per account: every enabled setup needs an approving verdict.
+    # Enforced per account: every enabled setup in this account's config needs
+    # an approving verdict, so US100_EMA_VWAP is gated exactly like GER40.
     if setup and c.get("ai_gate_enforce",False) and (not ai or ai["decision"]!="APPROVE"):
         reason="AI veto or unavailable"
     if reason: return {"command":"WAIT","reason":reason}
@@ -415,7 +435,10 @@ def ingest_bias(account:str,symbol:str,bars:HistoryBars,cfg,review:bool=True):
     with state(account,cfg) as s:
         now=time.time()
         s["bias"][symbol]=snapshot
-        if {"H1","M5"}<=frames.keys() and not s["config"].get("always_open"):
+        # Which bars a candidate needs comes from the account's own config:
+        # every enabled setup for this symbol is evaluated, never a fixed
+        # three-setup list.
+        if required_frames(s["config"],symbol)<=frames.keys() and not s["config"].get("always_open"):
             from paper_signals import decisions
             try:
                 candidates,last=decisions(frames,symbol,s["config"]["setups"],now)

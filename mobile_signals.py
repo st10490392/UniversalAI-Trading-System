@@ -76,8 +76,7 @@ async def verified_lab(request: Request):
         if any(cfg.get(role) == "MOBILE_SIGNALS_SECRET" for cfg in registry.values()
                for role in ("control_token_env", "feed_token_env")):
             fail(503)
-        digests = [v.get("control_digest") for v in engine_registry.provisioned().values()] + \
-                  [v.get("feed_digest") for v in engine_registry.provisioned().values()]
+        digests = engine_registry.provisioned_digests()
         if engine_registry.digest(secret) in digests:
             fail(503)
     except (AttributeError, ValueError):

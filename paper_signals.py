@@ -25,7 +25,10 @@ def decisions(frames,symbol,setups,now):
     ny=pd.Timestamp(str(clock.date())+" 09:30",tz="America/New_York").tz_convert("UTC")
     if symbol=="XAUUSD" and clock>=ny: start=ny
     candidates=[]; last={}
-    for tf,seconds in (("M5",300),("M15",900)):
+    # Only the frames the feed actually supplied are evaluated, so an account
+    # whose enabled setups need M15 (EMA VWAP) still gets candidates when the
+    # bridge sends no M5 bars.
+    for tf,seconds in ((tf,seconds) for tf,seconds in (("M5",300),("M15",900)) if tf in frames):
         f=closed(frames[tf],seconds,now)
         end=f.index[-1]+pd.Timedelta(seconds=seconds)
         if now-end.timestamp()>=seconds: continue

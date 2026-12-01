@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
+import control_storage
 import paper_control
 
 SECRET = "ea_gateway_secret_" + "x" * 32
@@ -41,10 +42,10 @@ def body(**over):
 
 def bind_license(path, scope="EA_ONLY"):
     with sqlite3.connect(path) as db:
-        db.executescript(paper_control.control_storage.SCHEMA)
+        db.executescript(control_storage.SCHEMA)
         db.execute("INSERT INTO mobile_license(id,digest,account,scope,expires,revoked,device,login,server,generation)"
                    " VALUES(?,?,?,?,?,0,?,?,?,0)",
-                   ("lic1", "digest1", ACCOUNT, scope, time.time() + 3600, "dev1", LOGIN, SERVER, 0))
+                   ("lic1", "digest1", ACCOUNT, scope, time.time() + 3600, "dev1", LOGIN, SERVER))
         db.commit()
 
 
@@ -66,7 +67,7 @@ def test_provision_creates_isolated_account(gw):
         row = db.execute("SELECT control_digest,feed_digest FROM ea_gateway WHERE account=?", (ACCOUNT,)).fetchone()
     assert state["config"]["execution_mode"] == "broker" and state["config"]["paper_mode"] is True
     assert state["registration"]["login"] == LOGIN and state["registration"]["enabled"] is False
-    assert row["control_digest"] != row["feed_digest"]
+    assert row[0] != row[1]
 
 
 

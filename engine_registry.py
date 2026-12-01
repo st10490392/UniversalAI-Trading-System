@@ -10,6 +10,8 @@ import json
 import os
 import re
 import secrets
+import sqlite3
+from pathlib import Path
 
 from control_storage import transaction
 
@@ -39,6 +41,35 @@ def provisioned():
         cfg["feed_digest"] = row["feed_digest"]
         out[row["account"]] = cfg
     return out
+
+
+def provisioned_digests():
+    """Bearer digests of gateway accounts, read without writer initialization.
+
+    Read-only on purpose: the mobile projection must not create or touch the
+    control store, so a read here never runs the writer schema or a lock.
+    """
+    url = os.getenv("DATABASE_URL", "").strip()
+    if url:
+        import psycopg
+        try:
+            with psycopg.connect(url, connect_timeout=3, prepare_threshold=None) as connection:
+                connection.read_only = True  # psycopg starts BEGIN READ ONLY before SELECT
+                rows = connection.execute("SELECT control_digest,feed_digest FROM trading_control.ea_gateway").fetchall()
+        except psycopg.errors.UndefinedTable:
+            return []
+    else:
+        path = Path(os.getenv("PAPER_STATE_DB", Path(__file__).with_name("paper_state.db")))
+        if not path.exists():
+            return []
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)
+        try:
+            rows = connection.execute("SELECT control_digest,feed_digest FROM ea_gateway").fetchall()
+        except sqlite3.OperationalError:
+            rows = []  # a control store without gateway accounts yet
+        finally:
+            connection.close()
+    return [value for row in rows for value in row if value]
 
 
 def config(account: str):
@@ -81,7 +112,7 @@ def token_valid(cfg, role: str, authorization: str) -> bool:
         want = cfg.get(role + "_digest")
         if not want or digest(presented) != want:
             return False
-        used = [v.get("control_digest") for v in provisioned().values()] + [v.get("feed_digest") for v in provisioned().values()]
+        used = provisioned_digests()
         if used.count(want) != 1 or digest(presented) in {digest(v) for v in secret_values()}:
             return False
         return True

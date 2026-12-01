@@ -102,3 +102,61 @@ def test_closed_bar_orb_drives_signal_without_future_bars():
     assert result==[(setup,1,100.,now)]
     frames["M5"].loc[200]=[now,100.,100.,80.,150.,10]
     assert decisions(frames,"XAUUSD",[setup],now)[0]==result
+
+
+def bar_frames(seconds,count,now,price=100.):
+    start=now//seconds*seconds-count*seconds
+    return {"time":list(range(start,now//seconds*seconds,seconds)),
+            "open":[price]*count,"close":[price]*count,"high":[price+1.]*count,
+            "low":[price-1.]*count,"tick_volume":[10]*count}
+
+
+def test_required_frames_follow_enabled_setups():
+    """The feed requirement is derived from the account config, not setup ids."""
+    config=dict(setups=[
+        dict(symbol="Germany 40",strategy="EMA VWAP",enabled=True),
+        dict(symbol="US Tech 100",strategy="EMA VWAP",enabled=True),
+        dict(symbol="XAUUSD",strategy="Session ORB",enabled=False),
+        dict(symbol="XAUUSD",strategy="EMA VWAP",enabled=False)],
+        signal_timeframes={"Session ORB":"M5","EMA VWAP":"M15"})
+    assert core.required_frames(config,"Germany 40")=={"H1","M15"}
+    assert core.required_frames(config,"US Tech 100")=={"H1","M15"}
+    # Gold stays shadowed, so an M5 feed is not required until it is re-enabled.
+    assert core.required_frames(config,"XAUUSD")=={"H1"}
+    config["setups"][2]["enabled"]=True
+    assert core.required_frames(config,"XAUUSD")=={"H1","M5"}
+    # A profile without the mapping falls back to the strategy's timeframe.
+    assert core.required_frames(dict(setups=[dict(symbol="US Tech 100",
+                                                  strategy="EMA VWAP",enabled=True)]),
+                                "US Tech 100")=={"H1","M15"}
+
+
+def test_vwap_feed_without_m5_bars_still_produces_candidates():
+    import pandas as pd
+    from paper_signals import decisions
+
+    now=int(pd.Timestamp("2026-11-25 14:00",tz="UTC").timestamp())
+    frames={"H1":pd.DataFrame(bar_frames(3600,220,now)),"M15":pd.DataFrame(bar_frames(900,28,now))}
+    setup={"symbol":"US Tech 100","strategy":"EMA VWAP","enabled":True,"profile":"2R"}
+    _,last=decisions(frames,"US Tech 100",[setup],now)
+    assert set(last)=={"M15"}
+
+
+def test_ai_gate_covers_every_enabled_setup(clients):
+    """US100_EMA_VWAP is gated like GER40_EMA_VWAP: enforcement is per account."""
+    client,now,registry=clients
+    mark=dict(symbol="US Tech 100",timestamp=now,bid=100.,ask=100.,cash_per_price_unit=1.,
+              volume_min=.01,volume_step=.01,volume_max=100.)
+    intent=dict(id="us1",symbol="US Tech 100",strategy="EMA VWAP",side="BUY",stop=99.,target=102.)
+    with core.state("a",registry["a"]) as s:
+        s["config"]["setups"]=[dict(symbol="US Tech 100",strategy="EMA VWAP",enabled=True,
+                                    entry_utc=["14:00","17:30"],profile="2R",
+                                    max_trades_per_session=1,id="US100_EMA_VWAP")]
+        s["config"]["ai_gate_enforce"]=True
+        s["quotes"]["US Tech 100"]=mark
+        s["bias"]["US Tech 100"]={"direction":"BULLISH","as_of":now}
+        s["calendar"]={"start":now-3600,"end":now+3600,"events":[]}
+    assert client.post("/accounts/a/paper-intents",headers=token("af"),json=intent).json()=={"command":"WAIT","reason":"AI veto or unavailable"}
+    with core.state("a",registry["a"]) as s: s["config"]["ai_gate_enforce"]=False
+    assert client.post("/accounts/a/paper-intents",headers=token("af"),json=intent).json()["paper_mode"] is True
+

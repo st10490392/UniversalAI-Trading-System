@@ -209,11 +209,18 @@ before a broker order). Account names are never hard-coded: the mobile
 projection reads `MOBILE_SIGNALS_ACCOUNT`, and gateway accounts are persisted
 in the control store with bearer-token digests rather than plaintext.
 
+Candidates are derived from each account's own config, never a fixed setup list: the
+enabled setups for a symbol plus that profile's `signal_timeframes` decide which bars
+the feed must supply, so a two-setup book (Germany 40 and US Tech 100 EMA VWAP) needs
+H1 + M15 and a shadowed Gold setup adds nothing. `ai_gate_enforce` gates every enabled
+setup in that account, and `GET /internal/ea/feed-symbols` reports the union the master
+terminal should feed.
+
 | Gateway request | Purpose |
 |---|---|
 | POST /internal/ea/provision | Creates or re-syncs one isolated engine account for an MT5 login/server with its risk caps and `execution_mode: broker`. Returns the control/feed tokens once; only their digests are stored. Demo servers are required unless `ALLOW_REAL_ACCOUNTS=true`. Idempotent per account key. |
 | POST /internal/ea/accounts/{account}/commands/{command} | `PAUSE_TRADING`, `RESUME_TRADING` or `EMERGENCY_STOP`, requiring an active EA-scope licence bound to that account, login and server. Resuming never clears a daily-loss, drawdown or emergency lock. |
-| GET /internal/ea/accounts/{account}/telemetry | Balance, equity, floating P&L, daily-loss/drawdown percentages, engine lock, open positions, closed trade history, quote age and the enforced caps. `no-store`, and nothing is invented when state is missing. |
+| GET /internal/ea/accounts/{account}/telemetry | Balance, equity, floating P&L, daily-loss/drawdown percentages, engine lock, open positions, closed trade history, quote age, last heartbeat and the enforced caps. `no-store`, and nothing is invented when state is missing. |
 | POST /internal/ea/feed/quote and /internal/ea/feed/bars/{symbol} | The master terminal's single feed: one tick or closed-bar batch is applied to every paper account, marking equity, enforcing exits, recording a heartbeat and producing each account's own signal. Accounts that do not track the symbol are reported as skipped. |
 | GET /internal/ea/feed-symbols and GET /internal/ea/accounts | The union of tracked symbols and every account's live summary, so a master terminal and the app discover new accounts without a redeploy. |
 | GET /internal/ea/accounts/{account}/execution-plan | The positions and caps a user's terminal executes against, authorized by the licence bound to that MT5 login/server; demo servers only unless `ALLOW_REAL_ACCOUNTS=true`, and empty while paused or locked. |

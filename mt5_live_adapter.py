@@ -23,13 +23,20 @@ def resolve_symbol(mt, name, overrides=None):
     if direct:
         return direct.name
     override = (overrides or {}).get(name)
-    aliases = {"XAUUSD": ["XAUUSD", "Gold"], "Germany 40": ["Germany 40", "GER40", "DE40", "GER40m", "DE40m"],
+    # Variant spellings (GER40m, US100m, Gold.m, ...) are matched by the suffix
+    # pattern below, so they stay out of the alias list: only the broker's own
+    # instrument names count as exact matches, which keeps one name unambiguous.
+    aliases = {"XAUUSD": ["XAUUSD", "Gold"], "Germany 40": ["Germany 40", "GER40", "DE40"],
                "Wall Street 30": ["US30", "DJ30", "WallStreet30"],
-               "US Tech 100": ["US100", "NAS100", "USTEC", "US100m", "NAS100m"]}
-    # An explicit map is authoritative: it removes ambiguity when a broker
-    # lists several aliases of the same instrument.
-    keys = [name, *override] if override else [name, *aliases.get(name, [])]
+               "US Tech 100": ["US100", "NAS100", "USTEC"]}
+    # An explicit map is authoritative: it names the instrument the terminal
+    # uses even when several aliases are listed, and it also covers a broker
+    # whose listing uses a spelling the engine does not know.
     names = [s.name for s in (mt.symbols_get() or ())]
+    if override:
+        listed = {n.casefold(): n for n in names}
+        return next((listed[key.casefold()] for key in override if key.casefold() in listed), override[0])
+    keys = [name, *aliases.get(name, [])]
     exact = [n for n in names if n.casefold() in {a.casefold() for a in keys}]
     options = exact or [n for n in names if any(re.fullmatch(re.escape(a) + r"(?:[._-][A-Za-z0-9]+|m|pro|micro|cash)", n, re.I) for a in keys)]
     if len(options) != 1:
