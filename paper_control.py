@@ -175,7 +175,11 @@ def state(account,cfg,*,include_db=False):
             profile=json.loads(Path(cfg.get("config",ROOT/"three_setup_portfolio.json")).read_text())
             if profile.get("paper_mode") is not True or profile.get("profile")!=cfg["profile"]:
                 raise HTTPException(409,"Invalid paper profile")
-            balance=float(cfg["starting_balance"])
+            # An account without configured capital is enrolled for signals only;
+            # it must not fail the feed fan-out for accounts that can trade.
+            capital=cfg.get("starting_balance")
+            if capital is None: raise HTTPException(409,"Engine account has no paper capital configured")
+            balance=float(capital)
             if not math.isfinite(balance) or balance<=0: raise HTTPException(409,"Invalid paper capital")
             s=dict(profile=cfg["profile"],config=profile,balance=balance,peak=balance,day_open=balance,
                    day="",locked=None,positions=[],history=[],quotes={},bias={},calendar=None,used={})

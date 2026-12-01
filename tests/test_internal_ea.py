@@ -206,3 +206,24 @@ def test_master_feed_broadcasts_every_account(gw):
                                      cash_per_price_unit=1.0, volume_min=0.01, volume_step=0.01, volume_max=10.0))
     assert {row["account"] for row in shadowed.json()["applied"]} == {"ea_one", "ea_two"}
 
+
+
+def test_feed_skips_an_account_without_capital(gw, monkeypatch):
+    """A signal-only registry row must not fail the feed for accounts that trade."""
+    path, client, headers = gw
+    monkeypatch.setenv("PAPER_ACCOUNTS_JSON", json.dumps({
+        "alerts_only": {"profile": "prop_firm_matchtrader",
+                        "config": "config/family_demo_mt5.json",
+                        "control_token_env": "ALERTS_CONTROL", "feed_token_env": "ALERTS_FEED"}}))
+    monkeypatch.setenv("ALERTS_CONTROL", "alerts-control-token-" + "a" * 24)
+    monkeypatch.setenv("ALERTS_FEED", "alerts-feed-token-" + "b" * 24)
+    client.post("/internal/ea/provision", json=body(), headers=headers)
+    r = client.post("/internal/ea/feed/quote", headers=headers,
+                    json=dict(symbol="Germany 40", timestamp=time.time(), bid=25000.0, ask=25010.0,
+                              cash_per_price_unit=1.0, volume_min=0.01, volume_step=0.01, volume_max=10.0))
+    assert r.status_code == 200
+    assert {row["account"] for row in r.json()["applied"]} == {ACCOUNT}
+    skipped = r.json()["skipped"]
+    assert [row["account"] for row in skipped] == ["alerts_only"]
+    assert skipped[0]["status"] == 409 and "capital" in skipped[0]["reason"]
+

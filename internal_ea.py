@@ -381,6 +381,10 @@ def fan_out(payload, apply):
             applied.append({"account": account, **apply(account, cfg, payload)})
         except HTTPException as exc:
             skipped.append({"account": account, "status": exc.status_code, "reason": exc.detail})
+        except (KeyError, ValueError, TypeError) as exc:
+            # A malformed registry row must not fail the feed for other accounts.
+            skipped.append({"account": account, "status": 409,
+                            "reason": "Engine account configuration is incomplete: " + str(exc)})
     return JSONResponse({"applied": applied, "skipped": skipped}, headers=NO_STORE)
 
 
