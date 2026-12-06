@@ -1,0 +1,39 @@
+# Mini hedge fund playbook. Plain settings you can edit. PAPER ONLY: there is no live order code.
+[mandate]
+summary = "Intraday XAUUSD on paper. Max 0.5% risk per trade. Never trade without a stop or your approval."
+symbol = "XAUUSD"
+
+[account]
+starting_balance = 10000.0      # paper money, assumed
+value_per_price_unit_per_lot = 100.0   # XAUUSD: 100 oz per lot; check against your broker
+min_lot = 0.01
+lot_step = 0.01
+max_lot = 5.0
+
+[risk]
+risk_per_trade_pct = 0.5
+daily_loss_limit_pct = 3.0
+kill_switch_drawdown_pct = 10.0   # same as the existing EA's total limit
+max_consecutive_losses = 3        # no new entries until the next UTC day
+max_open_positions = 1
+max_trades_per_day = 2
+min_reward_risk = 2.0
+max_data_age_minutes = 5          # measured from the close of the signal bar
+require_gates_passed = true       # no passing all 7 gates, no paper trade
+
+[news]
+require_calendar = true
+covered_through = ""              # e.g. "2026-12-31" once you have entered every event up to then
+blackout_minutes = 30
+events_utc = []                   # e.g. ["2026-12-10T13:30:00+00:00"] from the BLS and Fed calendars
+
+[lab]
+train_months = 12
+test_months = 3
+min_oos_trades = 100
+cost_multiplier = 2.0
+slippage_points = 2.0
+monte_carlo_runs = 1000
+random_baseline_runs = 200
+max_drawdown_pct = 10.0
+seed = 20261206
