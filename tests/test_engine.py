@@ -75,10 +75,13 @@ def test_m15_export_times_resample_to_completed_h1_bars():
     assert hourly.iloc[0].close==13
 
 
-def test_api_license_binding_admin_and_immediate_poll_revoke(monkeypatch,tmp_path):
+def test_api_dashboard_binding_admin_endpoints_and_backend_poll_authorization(monkeypatch,tmp_path):
+    """Licence issuance is retired; EA polls are authorized by the backend."""
     from fastapi.testclient import TestClient
+    import backend_licensing
     monkeypatch.setattr(brain,"DB_PATH",tmp_path/"accounts.db")
     monkeypatch.setenv("ADMIN_PIN","admin-test-pin")
+    monkeypatch.setenv("EA_INSTANCE_IDS_JSON",'{"123":"0b5e1c2d-3e4f-4a5b-8c9d-0e1f2a3b4c5d"}')
     brain.init_db()
     client=TestClient(brain.app)
     assert client.get("/manifest.webmanifest").status_code==200
@@ -86,28 +89,54 @@ def test_api_license_binding_admin_and_immediate_poll_revoke(monkeypatch,tmp_pat
     assert client.get("/icon.svg").status_code==200
     admin={"X-Admin-PIN":"admin-test-pin"}
     assert client.get("/api/admin/licenses").status_code==401
-    created=client.post("/api/admin/licenses/create",json={"owner_name":"Demo test"},headers=admin)
-    assert created.status_code==200
-    key=created.json()["license_key"]
-    activation={"license_key":key,"account_id":"123","device_id":"device-uuid-001"}
+    # A historic local row still serves dashboard binding, but grants no trading.
+    with brain._connect() as c:
+        c.execute("INSERT INTO licenses(license_key,owner_name,bound_account_id,bound_device_id)"
+                  " VALUES('UAI-AAAA-AAAA-AAAA-AAAA','Demo test','123','device-uuid-001')")
+    assert client.get("/api/admin/licenses",headers=admin).status_code==200
+    assert client.post("/api/admin/licenses/create",json={"owner_name":"Demo test"},headers=admin).status_code==410
+    assert client.post("/api/admin/licenses/UAI-AAAA-AAAA-AAAA-AAAA/toggle",json={"is_active":False},headers=admin).status_code==410
+    assert client.post("/api/admin/licenses/UAI-AAAA-AAAA-AAAA-AAAA/reset-device",headers=admin).status_code==410
+    activation={"license_key":"UAI-AAAA-AAAA-AAAA-AAAA","account_id":"123","device_id":"device-uuid-001"}
     assert client.post("/api/activate",json=activation).status_code==200
     assert client.post("/api/activate",json={**activation,"device_id":"device-uuid-002"}).status_code==403
     assert client.post("/api/activate",json={**activation,"account_id":"456"}).status_code==403
-    headers={"X-License-Key":key,"X-License-Account-ID":"123","X-Device-ID":"device-uuid-001"}
+    headers={"X-License-Key":"UAI-AAAA-AAAA-AAAA-AAAA","X-License-Account-ID":"123","X-Device-ID":"device-uuid-001"}
     data={"account_id":"123","broker_server":"Demo","account_type":"broker","risk_pct":1.0,"max_daily_dd_pct":4.0,"max_total_dd_pct":10,"active":True}
     assert client.post("/api/accounts",json=data,headers=headers).status_code==200
     assert client.get("/api/accounts/123/status",headers={**headers,"X-Device-ID":"device-uuid-002"}).status_code==403
-    license_row=client.get("/api/admin/licenses",headers=admin).json()[0]
-    assert license_row["bound_account_id"]=="123" and license_row["bound_device_id"]=="device-uuid-001"
     monkeypatch.setattr(brain,"analyze_symbol",lambda *args,**kwargs:None)
-    poll=client.get("/api/ea/poll/123/EURUSD",headers={"X-License-Key":key,"X-Account-Balance":"10000","X-Account-Equity":"9900"})
+    poll=client.get("/api/ea/poll/123/EURUSD",headers={"X-Account-Balance":"10000","X-Account-Equity":"9900"})
     assert poll.status_code==200 and poll.json()["decision"]=="WAIT"
     assert poll.json()["max_daily_dd_pct"]==4
     assert client.get("/api/accounts/123/status",headers=headers).json()["account"]["active"]==1
     state=client.get("/api/accounts/123/status",headers=headers).json()["state"]
     assert state["balance"]==10000 and state["equity"]==9900
-    assert client.post(f"/api/admin/licenses/{key}/toggle",json={"is_active":False},headers=admin).status_code==200
-    assert client.get("/api/ea/poll/123/EURUSD",headers={"X-License-Key":key}).json()=={"command":"UNAUTHORIZED"}
+    # Revocation at the backend is immediate: the EA gets UNAUTHORIZED.
+    backend_licensing.client.invalidate()
+    backend_licensing.client._post=lambda url,hd,body,timeout:(403,{"data":{
+        "schema_version":1,"checked_at":"2000-01-01T00:00:00+00:00","fresh_until":"2000-01-01T00:05:00+00:00",
+        "authorized":False,"reason":"LICENCE_REVOKED","instance_id":"0b5e1c2d-3e4f-4a5b-8c9d-0e1f2a3b4c5d",
+        "account_type":"DEMO","mode":"PAPER","connectivity":"ONLINE","licence_status":"REVOKED",
+        "expires_at":None,"entitlements":[],"ea_entitled":False,"paper_trading_permitted":False,
+        "live_trading_permitted":False}})
+    assert client.get("/api/ea/poll/123/EURUSD").json()=={"command":"UNAUTHORIZED"}
+    # An account with no backend instance binding is never authorized.
+    monkeypatch.setenv("EA_INSTANCE_IDS_JSON","{}")
+    assert client.get("/api/ea/poll/999/EURUSD").json()=={"command":"UNAUTHORIZED"}
+
+
+def test_a_local_license_row_never_authorizes_an_ea_poll(monkeypatch,tmp_path):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(brain,"DB_PATH",tmp_path/"accounts.db")
+    monkeypatch.setenv("EA_INSTANCE_IDS_JSON","{}")  # no backend binding whatsoever
+    brain.init_db()
+    with brain._connect() as c:
+        c.execute("INSERT INTO licenses(license_key,owner_name,is_active,bound_account_id,bound_device_id)"
+                  " VALUES('UAI-BBBB-AAAA-AAAA-AAAA','owner',1,'123','device-uuid-001')")
+    client=TestClient(brain.app)
+    assert brain._valid_license("UAI-BBBB-AAAA-AAAA-AAAA","123","device-uuid-001") is True
+    assert client.get("/api/ea/poll/123/EURUSD",headers={"X-License-Key":"UAI-BBBB-AAAA-AAAA-AAAA"}).json()=={"command":"UNAUTHORIZED"}
 
 
 def test_quant_and_bias_series_latest_match_single_bar_functions():
@@ -248,10 +277,13 @@ def test_approved_strategies_api_requires_license_and_returns_pairs(monkeypatch,
     monkeypatch.setattr(brain,"APPROVED_PATH",tmp_path/"approved.json")
     monkeypatch.setenv("ADMIN_PIN","admin-test-pin")
     brain.init_db();client=TestClient(brain.app);admin={"X-Admin-PIN":"admin-test-pin"}
-    key=client.post("/api/admin/licenses/create",json={"owner_name":"Dashboard test"},headers=admin).json()["license_key"]
-    activation={"license_key":key,"account_id":"321","device_id":"device-uuid-321"}
+    assert client.post("/api/admin/licenses/create",json={"owner_name":"Dashboard test"},headers=admin).status_code==410
+    with brain._connect() as c:
+        c.execute("INSERT INTO licenses(license_key,owner_name,bound_account_id,bound_device_id)"
+                  " VALUES('UAI-CCCC-AAAA-AAAA-AAAA','Dashboard test','321','device-uuid-321')")
+    activation={"license_key":"UAI-CCCC-AAAA-AAAA-AAAA","account_id":"321","device_id":"device-uuid-321"}
     assert client.post("/api/activate",json=activation).status_code==200
-    headers={"X-License-Key":key,"X-License-Account-ID":"321","X-Device-ID":"device-uuid-321"}
+    headers={"X-License-Key":"UAI-CCCC-AAAA-AAAA-AAAA","X-License-Account-ID":"321","X-Device-ID":"device-uuid-321"}
     assert client.get("/api/strategies").status_code==403
     approved={"generated_at":"2025-01-01T00:00:00Z","approved":[{"symbol":"EURUSD","asset_class":"forex","strategy":research_lab.STRATEGIES["A"],"oos":{"profit_factor":1.5,"trades":90},"monte_carlo":{"probability_of_ruin_pct":2.0}}]}
     brain.APPROVED_PATH.write_text(__import__("json").dumps(approved),encoding="utf-8")

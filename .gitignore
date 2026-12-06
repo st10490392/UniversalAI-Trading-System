@@ -15,3 +15,9 @@ data/research_audit_2026_11/
 approved_strategies.json
 logs/
 hedge_fund_state/
+
+paper_state.db*
+mt5_execution.db*
+
+.bridge.env
+.bridge-venv/
