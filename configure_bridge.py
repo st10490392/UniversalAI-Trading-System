@@ -6,7 +6,7 @@ def main():
     role=(input("Bridge role (feed, master, or client): ") or "feed").strip()
     if role not in ("feed","master","client"): raise SystemExit("Invalid bridge role; choose feed, master or client")
     config={"BRIDGE_ROLE":role}
-    for name,prompt in (("BACKEND_URL","Railway HTTPS base URL"),("BRIDGE_ACCOUNT","Engine account key"),
+    for name,prompt in (("BACKEND_URL","Engine API HTTPS base URL"),("BRIDGE_ACCOUNT","Engine account key"),
                         ("MT5_TERMINAL_PATH","MT5 terminal64.exe full path"),("MT5_LOGIN","Connected MT5 login"),
                         ("MT5_SERVER","Exact MT5 server")):
         value=input(prompt+": ").strip()

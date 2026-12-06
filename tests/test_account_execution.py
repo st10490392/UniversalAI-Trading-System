@@ -1,17 +1,21 @@
 ﻿import time
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
+import hashlib
 import pytest
 from fastapi.testclient import TestClient
+import backend_licensing as licensing
 import paper_control as core
 from mt5_live_adapter import Adapter,resolve_symbol
+
+INSTANCE = "0b5e1c2d-3e4f-4a5b-8c9d-0e1f2a3b4c5d"
 
 
 @pytest.fixture
 def api(tmp_path,monkeypatch):
     monkeypatch.setenv("PAPER_STATE_DB",str(tmp_path/"control.db"))
     monkeypatch.setenv("OWNER_MASTER_KEY","owner")
-    monkeypatch.setenv("PAPER_ACCOUNTS_JSON",'{"desk":{"profile":"prop_firm_core","starting_balance":10000,"feed_token_env":"FEED"}}')
+    monkeypatch.setenv("PAPER_ACCOUNTS_JSON",'{"desk":{"profile":"prop_firm_core","starting_balance":10000,"feed_token_env":"FEED","backend_instance_id":"'+INSTANCE+'"}}')
     monkeypatch.setenv("FEED","feed")
     return TestClient(core.app)
 
@@ -20,14 +24,34 @@ def headers(key,device="phone"):
     return {"Authorization":"Bearer "+key,"X-Device-ID":device}
 
 
-def issue(api,scope):
-    reply=api.post("/admin/licenses",headers=headers("owner"),json={"account":"desk","scope":scope})
-    assert reply.status_code==200
-    return reply.json()
+def historic_license(api,scope,key,account="desk",login=None,server=None):
+    """A row written before centralization: notification routing only, never trading."""
+    digest=hashlib.sha256(key.encode()).hexdigest()
+    with core.licenses.store() as db:
+        db.execute("INSERT INTO mobile_license(id,digest,account,scope,expires,revoked,device,login,server,generation)"
+                   " VALUES(?,?,?,?,?,0,NULL,?,?,0)",("lic-"+digest[:8],digest,account,scope,time.time()+3600,login,server))
+    return key
 
 
-def test_signal_license_and_queue(api):
-    reg=issue(api,"SIGNALS_ONLY"); h=headers(reg["license_key"])
+def refuse(monkeypatch,reason="LICENCE_EXPIRED"):
+    def post(url,hd,payload,timeout):
+        return 403,{"data":{"schema_version":1,"checked_at":"2000-01-01T00:00:00+00:00",
+                            "fresh_until":"2000-01-01T00:05:00+00:00","authorized":False,"reason":reason,
+                            "instance_id":payload.get("instance_id") or INSTANCE,"account_type":"DEMO",
+                            "mode":"PAPER","connectivity":"ONLINE","licence_status":reason,"expires_at":None,
+                            "entitlements":[],"ea_entitled":False,"paper_trading_permitted":False,
+                            "live_trading_permitted":False}}
+    monkeypatch.setattr(licensing.client,"_post",post)
+    licensing.client.invalidate()
+
+
+def test_local_issuance_is_retired_and_notification_binding_survives(api):
+    owner=headers("owner")
+    assert api.post("/admin/licenses",headers=owner,json={"account":"desk","scope":"SIGNALS_ONLY"}).status_code==410
+    key=historic_license(api,"SIGNALS_ONLY","uai_historic_signal_token")
+    assert api.post("/admin/licenses/abc/revoke",headers=owner).status_code==410
+    assert api.post("/admin/licenses/abc/reset",headers=owner).status_code==410
+    h=headers(key)
     assert api.get("/market-bias?account=desk",headers=h).status_code==403
     assert api.post("/licenses/activate",headers=h,json={"device_id":"phone"}).is_success
     assert api.post("/licenses/activate",headers=h,json={"device_id":"other"}).status_code==403
@@ -40,14 +64,13 @@ def test_signal_license_and_queue(api):
     assert api.get("/notifications/events",headers=h).json()[0]["alert"]["id"]=="setup"
     with core.licenses.store() as db:
         assert db.execute("SELECT count(*) FROM push_delivery").fetchone()[0]==1
-    assert api.post("/admin/licenses/"+reg["id"]+"/revoke",headers=headers("owner")).is_success
-    assert api.get("/notifications/events",headers=h).status_code==401
 
 
-def test_ea_registration_and_owner_reset(api):
-    reg=issue(api,"EA_ONLY");h=headers(reg["license_key"])
-    binding={"device_id":"phone","mt5_account_id":"123","mt5_server":"Deriv-Demo"}
-    assert api.post("/licenses/activate",headers=h,json=binding).is_success
+def test_a_historic_license_never_authorizes_new_exposure(api,monkeypatch):
+    """Notification scope still works; entries need the backend's answer."""
+    key=historic_license(api,"EA_ONLY","uai_historic_ea_token","desk","123","Deriv-Demo")
+    h=headers(key)
+    assert api.post("/licenses/activate",headers=h,json={"device_id":"phone","mt5_account_id":"123","mt5_server":"Deriv-Demo"}).is_success
     assert api.get("/accounts/desk/alerts",headers=h).status_code==403
     assert api.get("/market-bias?account=desk",headers=h).status_code==403
     data=dict(mt5_account_id="123",mt5_server="Deriv-Demo",risk_mode="percent",risk_value=.25,
@@ -55,10 +78,20 @@ def test_ea_registration_and_owner_reset(api):
     assert api.post("/ea/register-and-start",headers=h,json={**data,"mt5_account_id":"321"}).status_code==403
     assert api.post("/ea/register-and-start",headers=h,json=data).is_success
     url="/accounts/desk/execution-plan"
-    assert api.get(url,headers=headers("feed")).json()["enabled"]
-    assert api.post("/admin/licenses/"+reg["id"]+"/reset",headers=headers("owner")).is_success
-    assert not api.get(url,headers=headers("feed")).json()["enabled"]
+    assert api.get(url,headers=headers("feed")).json()["enabled"]  # backend says authorized
+    refuse(monkeypatch)
+    plan=api.get(url,headers=headers("feed")).json()
+    assert plan["enabled"] is False and plan["positions"]==[]
+    assert plan["authorization"].startswith("REFUSED:")
     assert api.get("/accounts/desk/status",headers=h).status_code==403
+
+
+def test_paper_entries_require_backend_authorization(api,monkeypatch):
+    """A refused authorization never means 'open a position'."""
+    refuse(monkeypatch,reason="LICENCE_REVOKED")
+    intent=dict(id="1",symbol="XAUUSD",strategy="Session ORB",side="BUY",stop=99.,target=103.)
+    reply=api.post("/accounts/desk/paper-intents",headers=headers("feed"),json=intent)
+    assert reply.json()["command"]=="WAIT" and "authorization refused" in reply.json()["reason"]
 
 
 def test_local_broker_symbol_names_resolve():

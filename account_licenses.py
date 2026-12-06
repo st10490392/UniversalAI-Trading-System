@@ -42,19 +42,12 @@ def public(row):
 
 @router.post("/admin/licenses",dependencies=[Depends(owner)])
 def issue(data:Issue):
-    if data.account not in engine_registry.accounts():
-        raise HTTPException(422,"Unknown engine account")
-    if data.expires_at and (not data.expires_at.tzinfo or data.expires_at.timestamp()<=time.time()):
-        raise HTTPException(422,"Expiration must be future and timezone-aware")
-    key="uai_"+secrets.token_urlsafe(32); uid=secrets.token_hex(12)
-    with store() as db:
-        db.execute("INSERT INTO mobile_license(id,digest,account,scope,expires) VALUES(?,?,?,?,?)",
-                   (uid,hashlib.sha256(key.encode()).hexdigest(),data.account,data.scope,data.expires_at.timestamp() if data.expires_at else None))
-    return {"id":uid,"license_key":key}
+    raise HTTPException(410,"Local licence issuance retired: the CodePhantom backend issues licences and entitlements")
 
 
 @router.get("/admin/licenses",dependencies=[Depends(owner)])
 def listing():
+    """Historic records only. They authorize nothing."""
     with store() as db: return [public(r) for r in db.execute("SELECT * FROM mobile_license")]
 
 
@@ -68,12 +61,7 @@ def inspect(uid:str):
 
 @router.post("/admin/licenses/{uid}/{action}",dependencies=[Depends(owner)])
 def manage(uid:str,action:Literal["reset","revoke"]):
-    sql="revoked=1" if action=="revoke" else "device=NULL,login=NULL,server=NULL"
-    with store() as db:
-        if not db.execute(f"UPDATE mobile_license SET {sql},generation=generation+1 WHERE id=?",(uid,)).rowcount:
-            raise HTTPException(404,"Unknown license")
-        db.execute("DELETE FROM push_device WHERE license=?",(uid,))
-    return {"action":action}
+    raise HTTPException(410,"Local licence state changes retired: revocation happens in the CodePhantom backend")
 
 
 def lookup(db,authorization):
@@ -88,6 +76,7 @@ def lookup(db,authorization):
 
 @router.post("/licenses/activate")
 def activate(data:Binding,authorization:str=Header(default="")):
+    """Notification binding for historic licences. Grants no trading authority."""
     with store() as db:
         r=lookup(db,authorization)
         ea=r["scope"]!="SIGNALS_ONLY"
@@ -101,6 +90,11 @@ def activate(data:Binding,authorization:str=Header(default="")):
 
 
 def licensed(authorization,device,scope,account=None):
+    """Notification-routing binding for historic licences.
+
+    Deliberately NOT a trading authority: no execution path consults this. New
+    positions are authorized by backend_licensing (license-check.v1) only.
+    """
     with store() as db:
         r=lookup(db,authorization)
         if not device or r["device"]!=device or (account is not None and r["account"]!=account):

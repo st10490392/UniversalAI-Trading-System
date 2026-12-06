@@ -2,6 +2,7 @@
 import threading
 from contextlib import asynccontextmanager
 import account_licenses as licenses
+import backend_licensing
 from mobile_signals import router as mobile_signals_router
 import engine_registry
 from internal_ea import router as internal_ea_router
@@ -138,22 +139,28 @@ def calendar_pause(s,now):
 
 
 def authorize(role,scope="EA_ONLY"):
+    """Transport authentication for machine callers.
+
+    This verifies *who is calling* (the provisioned control/feed credential,
+    stored as a digest). It says nothing about licensing: whether an account may
+    open new positions is decided by the CodePhantom backend
+    (backend_licensing / license-check.v1). Historic `uai_` licence tokens still
+    authenticate notification/dashboard routes via their account+device+scope
+    binding, but they grant no trading authority; the store keeps those rows as
+    history for notification routing and audit.
+    """
     def check(account:str,authorization:str=Header(default=""),x_device_id:str=Header(default="")):
         cfg=engine_registry.config(account) or {}
-        # Gateway-provisioned accounts authenticate with their own control/feed
-        # credentials (stored as digests), not with a device licence.
         if cfg.get("provisioned") and engine_registry.token_valid(cfg,role,authorization):
             return cfg
-        # A bound EA licence is the client's own credential. It may publish its
-        # terminal's data and read its own execution plan, so it serves both
-        # roles; device identity and the MT5 binding are verified by
-        # licenses.licensed, and a SIGNALS_ONLY device is refused for both.
         if authorization.startswith("Bearer uai_"):
-            licenses.licensed(authorization,x_device_id,scope if role=="control" else "EA_ONLY",account)
-            if not cfg: raise HTTPException(403,"Unknown engine account")
+            # Historic mobile licences: notification/dashboard transport only,
+            # bound to account+device+scope. Grants no trading authority - every
+            # path that opens new exposure asks backend_licensing instead.
+            licenses.licensed(authorization, x_device_id, scope)
             return cfg
-        if not engine_registry.token_valid(cfg,role,authorization):
-            raise HTTPException(401,"Invalid account token")
+        if not engine_registry.token_valid(cfg, role, authorization):
+            raise HTTPException(401, "Invalid account token")
         return cfg
     return check
 
@@ -161,6 +168,17 @@ def authorize(role,scope="EA_ONLY"):
 control=authorize("control")
 feed=authorize("feed")
 signals=authorize("control","SIGNALS_ONLY")
+
+
+def open_permitted(account:str,cfg) -> tuple[bool,str]:
+    """Whether this account may open NEW exposure right now.
+
+    False on every failure path: unconfigured backend, transport failure,
+    malformed answer, expired/revoked/suspended licence, missing entitlement,
+    unbound instance. Monitoring, quote ingestion and risk-reducing flattening
+    never consult this.
+    """
+    return backend_licensing.trading_permitted(account, cfg)
 
 
 @contextmanager
@@ -281,6 +299,10 @@ def calendar(account:str,data:Calendar,cfg=Depends(feed)):
 @app.post("/accounts/{account}/paper-intents")
 def enter(account:str,intent:Intent,cfg=Depends(feed)):
     now=time.time()
+    permitted,why=open_permitted(account,cfg)
+    if not permitted:
+        # Fail closed: an authorization failure never means "open a position".
+        return {"command":"WAIT","reason":f"Backend authorization refused ({why})"}
     with state(account,cfg) as s:
         return admit(s,intent,now)
 
@@ -338,8 +360,21 @@ def admit(s,intent,now,rule=None,ai=None):
     return {"paper_mode":True,"id":intent.id,"locked":s["locked"]}
 
 
+def require_backend_monitoring(account: str, cfg) -> None:
+    """Backend-bound accounts only expose account control (status, history,
+    settings) while the backend authorizes them. Emergency flatten stays
+    available regardless: risk-reducing management is never withheld.
+    Legacy owner-only accounts (no backend binding) keep transport-only gates.
+    """
+    if cfg.get("backend_instance_id"):
+        authorized, reason = backend_licensing.authorization_required(account, cfg)
+        if not authorized:
+            raise HTTPException(403, f"Backend authorization refused ({reason})")
+
+
 @app.get("/accounts/{account}/status")
 def status(account:str,cfg=Depends(control)):
+    require_backend_monitoring(account,cfg)
     now=time.time()
     with state(account,cfg) as s:
         rollover(s,now)
@@ -353,11 +388,13 @@ def status(account:str,cfg=Depends(control)):
 
 @app.get("/accounts/{account}/history")
 def history(account:str,cfg=Depends(control)):
+    require_backend_monitoring(account,cfg)
     with state(account,cfg) as s: return s["history"]
 
 
 @app.patch("/accounts/{account}/settings")
 def settings(account:str,patch:Settings,cfg=Depends(control)):
+    require_backend_monitoring(account,cfg)
     with state(account,cfg) as s:
         rollover(s,time.time())
         for key,value in patch.model_dump(exclude_none=True,exclude={"setups"}).items():
@@ -469,6 +506,12 @@ def ingest_bias(account:str,symbol:str,bars:HistoryBars,cfg,review:bool=True):
                  "calendar_covered":cal.get("start",now+1)<=now-900 and cal.get("end",0)>=now+900,
                  "upcoming_events":[e for e in cal.get("events",[]) if now-900<=e["timestamp"]<=now+14400
                                     and e["currency"].upper() in ("USD","EUR") and e["impact"].lower()=="high"]}
+    # Bias, quotes and risk-reducing exits keep working when authorization is
+    # refused; only admitting NEW candidates stops.
+    permitted,why=open_permitted(account,cfg)
+    if not permitted:
+        pending=[]
+
     if not review:
         admitted=0
         for setup,side,stop,end in pending:
@@ -478,7 +521,8 @@ def ingest_bias(account:str,symbol:str,bars:HistoryBars,cfg,review:bool=True):
                 if s["config"].get("ai_gate_enforce",False): continue
                 admit_reviewed_candidate(s,symbol,setup,side,stop,end,snapshot,review_id)
                 admitted+=any(p["id"]==review_id for p in s["positions"])
-        return {"accepted":True,"reviewed":False,"candidates":len(pending),"admitted":admitted}
+        return {"accepted":True,"reviewed":False,"candidates":len(pending),"admitted":admitted,
+                **({} if permitted else {"authorization":"refused","reason":why})}
     # Model I/O must never hold the transaction used to mark equity or flatten.
     from signal_ai import review as review_candidate
     latest=None
@@ -583,15 +627,23 @@ def register_ea(data:Registration,authorization:str=Header(default=""),x_device_
 
 @app.get("/accounts/{account}/execution-plan")
 def execution_plan(account:str,cfg=Depends(feed)):
-    with state(account,cfg,include_db=True) as (s,db):
-        reg=s.get("registration")
-        if not reg: return {"registered":False}
-        valid=db.execute("""SELECT 1 FROM mobile_license WHERE id=? AND generation=? AND revoked=0
-                AND (expires IS NULL OR expires>?) AND account=? AND login=? AND server=?""",
-                (reg["license_id"],reg["generation"],time.time(),account,reg["login"],reg["server"])).fetchone()
-        enabled=bool(valid and reg["enabled"] and not s["locked"])
-        return {"registered":True,"enabled":enabled,"login":reg["login"],"server":reg["server"],
-                "positions":s["positions"] if enabled else [],"risk":s["config"]}
+    """The EA's execution plan. Enablement is the backend's answer, never a
+    local licence row: a historic mobile_license row authorizes nothing.
+
+    Risk-reducing management (stop moves, closes, emergency stop) is served by
+    the adapter from the plan's positions, so an unauthorized account still
+    gets its open positions managed; only NEW entries are refused.
+    """
+    permitted, why = backend_licensing.trading_permitted(account, cfg)
+    with state(account, cfg) as s:
+        reg = s.get("registration")
+        if not reg: return {"registered": False}
+        enabled = bool(permitted and reg["enabled"] and not s["locked"])
+        # No entry list while unauthorized: the adapter then closes whatever is
+        # open (risk-reducing) instead of opening anything new.
+        return {"registered": True, "enabled": enabled, "login": reg["login"], "server": reg["server"],
+                "authorization": "AUTHORIZED" if permitted else f"REFUSED:{why}",
+                "positions": s["positions"] if enabled else [], "risk": s["config"]}
 
 
 @app.get("/accounts/{account}/ai-reviews")

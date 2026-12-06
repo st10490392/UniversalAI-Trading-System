@@ -16,7 +16,8 @@ def clients(tmp_path,monkeypatch):
     registry={}
     for account in ("a","b"):
         registry[account]=dict(profile="prop_firm_core",starting_balance=10000,
-                               control_token_env=account+"c",feed_token_env=account+"f")
+                               control_token_env=account+"c",feed_token_env=account+"f",
+                               backend_instance_id="0b5e1c2d-3e4f-4a5b-8c9d-0e1f2a3b4c5d")
         for role in "cf": monkeypatch.setenv(account+role,account+role)
     monkeypatch.setenv("PAPER_ACCOUNTS_JSON",json.dumps(registry))
     return TestClient(core.app),clock,registry

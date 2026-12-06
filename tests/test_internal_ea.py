@@ -1,4 +1,9 @@
-"""Server-to-server EA gateway: provisioning, commands and telemetry."""
+"""Server-to-server EA gateway: provisioning, commands and telemetry.
+
+Authorization is the CodePhantom backend's answer (license-check.v1), supplied by
+tests/conftest.py through a fake transport; no test reaches a real backend.
+"""
+from conftest import answer
 import json
 import sqlite3
 import time
@@ -7,13 +12,14 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
-import control_storage
+import backend_licensing as licensing
 import paper_control
 
 SECRET = "ea_gateway_secret_" + "x" * 32
 ACCOUNT = "ea_client_1"
 LOGIN = "1234567"
 SERVER = "Deriv-Demo"
+INSTANCE = "0b5e1c2d-3e4f-4a5b-8c9d-0e1f2a3b4c5d"
 
 
 @pytest.fixture
@@ -35,18 +41,23 @@ def body(**over):
     payload = dict(account_key=ACCOUNT, account_label="Client demo", mt5_account_id=LOGIN,
                    mt5_server=SERVER, platform="MT5", execution_mode="broker",
                    risk_mode="percent", risk_value=0.5, daily_loss_cap_pct=2.5,
-                   max_dd_cap_pct=7.5, starting_balance=100000)
+                   max_dd_cap_pct=7.5, starting_balance=100000, backend_instance_id=INSTANCE)
     payload.update(over)
     return payload
 
 
-def bind_license(path, scope="EA_ONLY"):
-    with sqlite3.connect(path) as db:
-        db.executescript(control_storage.SCHEMA)
-        db.execute("INSERT INTO mobile_license(id,digest,account,scope,expires,revoked,device,login,server,generation)"
-                   " VALUES(?,?,?,?,?,0,?,?,?,0)",
-                   ("lic1", "digest1", ACCOUNT, scope, time.time() + 3600, "dev1", LOGIN, SERVER))
-        db.commit()
+def refuse(monkeypatch, reason="LICENCE_REVOKED"):
+    """The backend answers 'no' for every instance, replacing the fake transport."""
+    def post(url, headers, payload, timeout):
+        return 403, {"data": {
+            "schema_version": 1, "checked_at": "2000-01-01T00:00:00+00:00",
+            "fresh_until": "2000-01-01T00:05:00+00:00", "authorized": False, "reason": reason,
+            "instance_id": payload.get("instance_id") or INSTANCE, "account_type": "DEMO",
+            "mode": "PAPER", "connectivity": "ONLINE", "licence_status": reason, "expires_at": None,
+            "entitlements": [], "ea_entitled": False, "paper_trading_permitted": False,
+            "live_trading_permitted": False}}
+    monkeypatch.setattr(licensing.client, "_post", post)
+    licensing.client.invalidate()
 
 
 def test_provision_creates_isolated_account(gw):
@@ -67,6 +78,9 @@ def test_provision_creates_isolated_account(gw):
         row = db.execute("SELECT control_digest,feed_digest FROM ea_gateway WHERE account=?", (ACCOUNT,)).fetchone()
     assert state["config"]["execution_mode"] == "broker" and state["config"]["paper_mode"] is True
     assert state["registration"]["login"] == LOGIN and state["registration"]["enabled"] is False
+    # The backend instance id is the identity authorization is bound to.
+    import engine_registry
+    assert engine_registry.config(ACCOUNT)["backend_instance_id"] == INSTANCE
     assert row[0] != row[1]
 
 
@@ -84,13 +98,25 @@ def test_provision_refuses_a_live_server_without_the_flag(gw):
                        headers=headers).status_code == 403
 
 
-def test_commands_require_an_active_bound_licence(gw):
+def test_commands_follow_backend_authorization_not_local_state(gw, monkeypatch):
+    """A refused authorization blocks new exposure while risk-reducing control survives."""
     path, client, headers = gw
     client.post("/internal/ea/provision", json=body(), headers=headers)
-    assert client.post(f"/internal/ea/accounts/{ACCOUNT}/commands/PAUSE_TRADING", headers=headers).status_code == 403
-    bind_license(path)
-    assert client.post(f"/internal/ea/accounts/{ACCOUNT}/commands/PAUSE_TRADING", headers=headers).status_code == 200
     assert client.post(f"/internal/ea/accounts/{ACCOUNT}/commands/RESUME_TRADING", headers=headers).status_code == 200
+    refuse(monkeypatch)
+    assert client.post(f"/internal/ea/accounts/{ACCOUNT}/commands/RESUME_TRADING", headers=headers).status_code == 403
+    assert client.post(f"/internal/ea/accounts/{ACCOUNT}/commands/PAUSE_TRADING", headers=headers).status_code == 200
+    assert client.post(f"/internal/ea/accounts/{ACCOUNT}/commands/EMERGENCY_STOP", headers=headers).status_code == 200
+
+
+def test_an_account_without_a_backend_instance_is_never_authorized(gw):
+    """No local fallback: an unbound instance is refused and never defaults to allowed."""
+    path, client, headers = gw
+    assert client.post("/internal/ea/provision", json=body(account_key="ea_unbound", backend_instance_id=None),
+                       headers=headers).status_code == 200
+    assert client.post("/internal/ea/accounts/ea_unbound/commands/RESUME_TRADING", headers=headers).status_code == 403
+    assert client.get("/internal/ea/accounts/ea_unbound/telemetry", headers=headers).status_code == 200
+    assert client.post("/internal/ea/accounts/ea_unbound/commands/EMERGENCY_STOP", headers=headers).status_code == 200
 
 
 
@@ -104,7 +130,6 @@ def test_missing_secret_fails_closed(gw, monkeypatch):
 def test_resume_never_clears_a_risk_cap_lock(gw):
     path, client, headers = gw
     client.post("/internal/ea/provision", json=body(), headers=headers)
-    bind_license(path)
     with sqlite3.connect(path) as db:
         state = json.loads(db.execute("SELECT state FROM engines WHERE account=?", (ACCOUNT,)).fetchone()[0])
         state["locked"] = "MAX_DRAWDOWN"
@@ -118,7 +143,6 @@ def test_resume_never_clears_a_risk_cap_lock(gw):
 def test_telemetry_reports_broker_metrics(gw):
     path, client, headers = gw
     created = client.post("/internal/ea/provision", json=body(), headers=headers).json()
-    bind_license(path)
     feed = {"Authorization": "Bearer " + created["feed_token"]}
     client.post(f"/accounts/{ACCOUNT}/quotes", headers=feed,
                 json=dict(symbol="Germany 40", timestamp=time.time(), bid=25000.0, ask=25010.0,
@@ -146,13 +170,16 @@ def test_ai_gate_is_configurable(gw, monkeypatch):
                        headers=headers).json()["caps"]["ai_gate_enforce"] is True
 
 
-def test_execution_plan_requires_a_bound_licence_and_demo_server(gw):
+def test_execution_plan_requires_backend_authorization_and_demo_server(gw, monkeypatch):
     path, client, headers = gw
     client.post("/internal/ea/provision", json=body(), headers=headers)
+    refuse(monkeypatch)
     plan = client.get(f"/internal/ea/accounts/{ACCOUNT}/execution-plan",
                       params={"mt5_account_id": LOGIN, "mt5_server": SERVER}, headers=headers)
     assert plan.status_code == 403
-    bind_license(path)
+    monkeypatch.setattr(licensing.client, "_post",
+                        lambda url, headers_, payload, timeout: (200, answer(instance_id=INSTANCE)))
+    licensing.client.invalidate()
     plan = client.get(f"/internal/ea/accounts/{ACCOUNT}/execution-plan",
                       params={"mt5_account_id": LOGIN, "mt5_server": SERVER}, headers=headers)
     assert plan.status_code == 200 and plan.json()["enabled"] is False and plan.json()["positions"] == []
@@ -165,7 +192,6 @@ def test_execution_plan_requires_a_bound_licence_and_demo_server(gw):
 def test_execution_plan_executes_only_after_activation(gw):
     path, client, headers = gw
     client.post("/internal/ea/provision", json=body(), headers=headers)
-    bind_license(path)
     with sqlite3.connect(path) as db:
         state = json.loads(db.execute("SELECT state FROM engines WHERE account=?", (ACCOUNT,)).fetchone()[0])
         state["registration"]["enabled"] = True
