@@ -22,6 +22,8 @@ from research_lab import STRATEGIES as RESEARCH_STRATEGIES, live_candidates
 from strategies import SIGNAL_SCHEMA, _make_wait, validate_signal
 import demo_orb
 import xau_ny_breakout as gold
+import backend_licensing
+import engine_registry
 
 ROOT=Path(__file__).resolve().parent
 load_dotenv(ROOT/".env",override=False)
@@ -111,15 +113,64 @@ def _valid_license(license_key:str,account_id:str,device_id:str|None=None,bind:b
             return False
         return True
 
-def _ea_authorized(key:str,account_id:str,device_id:str)->bool:
-    """EA polls: key must be active/unexpired/bound. If the EA sends X-Device-ID it must match the claimed device;
-    set UNIVERSALAI_REQUIRE_EA_DEVICE=1 to make the header mandatory."""
-    if not _valid_license(key,account_id):return False
-    dev=device_id.strip()
-    if dev:return _valid_license(key,account_id,dev)
-    return os.getenv("UNIVERSALAI_REQUIRE_EA_DEVICE","0")!="1"
+def _registry_binding(account_id:str)->tuple[str,str|None]:
+    """Backend instance id from the engine registry, which provisioning wrote.
+
+    Returns ("bound", id) when exactly one registry row for this MT5 login
+    carries a valid id, ("refused", None) when the registry holds a row for this
+    login but its binding is missing, duplicate or malformed, and
+    ("unconfigured"/"absent", None) when the registry knows nothing about this
+    login. A registry binding is authoritative: it is the same id the backend
+    issued and the same id license-check.v1 answers about, so the interim env
+    mapping must never override it.
+    """
+    if not (os.getenv("PAPER_STATE_DB") or os.getenv("DATABASE_URL")):return "unconfigured",None
+    try:rows=engine_registry.provisioned()
+    except Exception:
+        LOG.warning("EA instance binding unreadable (engine registry)");return "refused",None
+    present=[row.get("backend_instance_id") for row in rows.values() if row.get("login")==account_id]
+    if not present:return "absent",None
+    ids={v for v in present if isinstance(v,str)}
+    if len(ids)!=1 or any(not backend_licensing.UUID.fullmatch(v) for v in ids):return "refused",None
+    return "bound",next(iter(ids))
+
+
+def _instance_id(account_id:str)->str|None:
+    """MT5 login -> backend ea_instances id. Registry first, env mapping as fallback.
+
+    EA_INSTANCE_IDS_JSON is the documented interim fallback and is consulted only
+    when the engine registry knows nothing about this login (accounts provisioned
+    before the bridge existed). No binding at all means no authorization: the
+    poll answers UNAUTHORIZED and the EA keeps monitoring without opening
+    positions. Ambiguous or malformed bindings also answer None, never a guess.
+    """
+    status,instance=_registry_binding(account_id)
+    if status=="bound":return instance
+    if status=="refused":return None
+    try:
+        mapping=json.loads(os.getenv("EA_INSTANCE_IDS_JSON","{}"))
+    except ValueError:
+        return None
+    if not isinstance(mapping,dict):return None
+    value=mapping.get(account_id)
+    return value if isinstance(value,str) and backend_licensing.UUID.fullmatch(value) else None
+
+
+def _ea_authorized(account_id:str,device_id:str="",expected_instance:str|None=None,*,refresh:bool=False)->bool:
+    """EA polls: the CodePhantom backend decides authorization, nothing local.
+
+    Device binding and licence state are the backend's business (devices,
+    core_licences, entitlements). A local licenses row never authorizes trading.
+    """
+    instance=_instance_id(account_id)
+    if not instance or (expected_instance is not None and expected_instance != instance):return False
+    answer=backend_licensing.client.check(instance_id=instance, refresh=refresh)
+    return answer.paper_permitted
+
 
 def require_dashboard_license(x_license_key:str=Header(default=""),x_license_account_id:str=Header(default=""),x_device_id:str=Header(default=""))->LicenseContext:
+    """Dashboard access binding (legacy). Grants no trading authority: every
+    execution path asks the backend instead. Historic rows stay readable."""
     if not _valid_license(x_license_key,x_license_account_id,x_device_id,bind=True):raise HTTPException(403,"License activation is invalid or bound to another account/device")
     return LicenseContext(account_id=x_license_account_id,license_key=x_license_key.upper(),device_id=x_device_id)
 
@@ -470,32 +521,22 @@ def activate(request:ActivationRequest):
 
 @app.post("/api/admin/licenses/create")
 def create_license(request:LicenseCreate,_admin:None=Depends(require_admin)):
-    alphabet="ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    while True:
-        raw="".join(secrets.choice(alphabet) for _ in range(12));key="UAI-"+raw[:4]+"-"+raw[4:8]+"-"+raw[8:]
-        expires=(datetime.now(timezone.utc)+pd.Timedelta(days=request.expiry_days)).isoformat() if request.expiry_days else None
-        try:
-            with _connect() as c:c.execute("INSERT INTO licenses(license_key,owner_name,bound_account_id,expires_at) VALUES(?,?,?,?)",(key,request.owner_name.strip(),request.bound_account_id,expires))
-            return {"license_key":key,"owner_name":request.owner_name.strip(),"bound_account_id":request.bound_account_id,"expires_at":expires,"is_active":True}
-        except sqlite3.IntegrityError:continue
+    raise HTTPException(410,"Licence issuance retired: the CodePhantom backend issues licences and entitlements")
 
 @app.get("/api/admin/licenses")
 def list_licenses(_admin:None=Depends(require_admin)):
+    """Read-only view of historic local records. They authorize nothing."""
     with _connect() as c:rows=c.execute("SELECT * FROM licenses ORDER BY created_at DESC").fetchall()
     now=datetime.now(timezone.utc)
     return [{**dict(r),"expired":bool(r["expires_at"] and datetime.fromisoformat(r["expires_at"])<=now)} for r in rows]
 
 @app.post("/api/admin/licenses/{key}/toggle")
 def toggle_license(key:str,request:LicenseToggle,_admin:None=Depends(require_admin)):
-    with _connect() as c:cur=c.execute("UPDATE licenses SET is_active=? WHERE license_key=?",(int(request.is_active),key.upper()))
-    if not cur.rowcount:raise HTTPException(404,"License not found")
-    return {"license_key":key.upper(),"is_active":request.is_active}
+    raise HTTPException(410,"Licence state changes retired: revocation happens in the CodePhantom backend")
 
 @app.post("/api/admin/licenses/{key}/reset-device")
 def reset_license_device(key:str,_admin:None=Depends(require_admin)):
-    with _connect() as c:cur=c.execute("UPDATE licenses SET bound_device_id=NULL WHERE license_key=?",(key.upper(),))
-    if not cur.rowcount:raise HTTPException(404,"License not found")
-    return {"license_key":key.upper(),"device_reset":True}
+    raise HTTPException(410,"Device binding retired: device binding is enforced by the CodePhantom backend")
 
 @app.get("/api/accounts")
 def accounts(auth:LicenseContext=Depends(require_dashboard_license)):
@@ -614,15 +655,37 @@ def evaluate_demo_gold(account_id, symbol, account):
             "demo_preflight_lots":lots}
 
 
+class BridgePaperPoll(BaseModel):
+    account_id: str = Field(pattern=r"^[0-9]{1,20}$")
+    symbol: str = Field(min_length=1, max_length=64)
+    bridge_instance: str = Field(min_length=36, max_length=36)
+    balance: float = Field(ge=0, allow_inf_nan=False)
+    equity: float = Field(allow_inf_nan=False)
+    demo_orb_profile: bool = False
+    demo_xau_ny_breakout: bool = False
+    resume_check: bool = False
+
+
+@app.post("/api/ea/paper-poll")
+def bridge_paper_poll(body: BridgePaperPoll):
+    if body.resume_check:
+        if not _ea_authorized(body.account_id, expected_instance=body.bridge_instance, refresh=True):
+            return {"command": "UNAUTHORIZED"}
+        return {"command": "WAIT", "decision": "WAIT", "paper_instance_id": body.bridge_instance}
+    return ea_poll(body.account_id, body.symbol, body.balance, body.equity, "", "",
+                   body.demo_orb_profile, body.demo_xau_ny_breakout, body.bridge_instance)
+
+
 @app.get("/api/ea/poll/{account_id}/{symbol}")
-def ea_poll(account_id:str,symbol:str,balance:float=Header(default=0,alias="X-Account-Balance"),equity:float=Header(default=0,alias="X-Account-Equity"),x_license_key:str=Header(default=""),x_device_id:str=Header(default=""),demo_orb_profile:bool=False,demo_xau_ny_breakout:bool=False):
+def ea_poll(account_id:str,symbol:str,balance:float=Header(default=0,alias="X-Account-Balance"),equity:float=Header(default=0,alias="X-Account-Equity"),x_license_key:str=Header(default=""),x_device_id:str=Header(default=""),demo_orb_profile:bool=False,demo_xau_ny_breakout:bool=False,bridge_instance:str|None=None):
     init_db()
-    if not _ea_authorized(x_license_key,account_id,x_device_id):return {"command":"UNAUTHORIZED"}
+    if not _ea_authorized(account_id,x_device_id,bridge_instance):return {"command":"UNAUTHORIZED"}
+    bridge_grant={"paper_instance_id":bridge_instance} if bridge_instance is not None else {}
     with _connect() as c:
         a=c.execute("SELECT * FROM accounts WHERE account_id=?",(account_id,)).fetchone()
         if not a:raise HTTPException(404,"Account not configured")
         c.execute("INSERT INTO account_state(account_id,balance,equity) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET balance=excluded.balance,equity=excluded.equity,updated_at=CURRENT_TIMESTAMP",(account_id,balance,equity))
-    if not a["active"]:return {**_wait_signal("Account stopped"),"risk_pct":a["risk_pct"],"max_daily_dd_pct":a["max_daily_dd_pct"],"max_total_dd_pct":a["max_total_dd_pct"]}
+    if not a["active"]:return {**bridge_grant,**_wait_signal("Account stopped"),"risk_pct":a["risk_pct"],"max_daily_dd_pct":a["max_daily_dd_pct"],"max_total_dd_pct":a["max_total_dd_pct"]}
     with _scanner_lock:
         try:
             if demo_xau_ny_breakout:
@@ -630,10 +693,10 @@ def ea_poll(account_id:str,symbol:str,balance:float=Header(default=0,alias="X-Ac
             else:
                 result=evaluate_demo_orb(account_id,symbol,a) if demo_orb_profile else analyze_symbol(symbol,account_id)
         except Exception:LOG.exception("analyze_symbol failed for %s",symbol);result=None
-    if not result or result["decision"] not in ("BUY","SELL"):return {**_wait_signal(result["reason"] if result else "No qualified setup"),"risk_pct":a["risk_pct"],"max_daily_dd_pct":a["max_daily_dd_pct"],"max_total_dd_pct":a["max_total_dd_pct"]}
+    if not result or result["decision"] not in ("BUY","SELL"):return {**bridge_grant,**_wait_signal(result["reason"] if result else "No qualified setup"),"risk_pct":a["risk_pct"],"max_daily_dd_pct":a["max_daily_dd_pct"],"max_total_dd_pct":a["max_total_dd_pct"]}
     result=dict(result)  # never mutate the per-symbol cache shared across accounts/threads
     result.update({"execution_delay_seconds":random.randint(3,15) if a["account_type"]=="prop" else 0,"tp_offset_points":random.uniform(1,3) if a["account_type"]=="prop" else 0,"risk_pct":a["risk_pct"],"max_daily_dd_pct":a["max_daily_dd_pct"],"max_total_dd_pct":a["max_total_dd_pct"]})
-    return result
+    return {**result,**bridge_grant}
 
 def scan_loop():
     """Optional dashboard feed scanner; EA polling is an independent interface."""
