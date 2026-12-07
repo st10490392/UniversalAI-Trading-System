@@ -1,0 +1,21 @@
+mcp_servers:
+  phantom-fund:
+    command: "python"
+    args: ["-m", "phantom_fund.mcp_server"]
+    env:
+      LIVE_TRADING_ENABLED: "false"
+      FUND_STATE_DIR: "./fund_state"
+  headway-mt5:
+    url: "http://127.0.0.1:22346/mcp"
+    headers:
+      Authorization: "Bearer <token>"
+
+cron:
+  - name: pre-london-astro
+    schedule: "35 9 * * 1-5"
+    timezone: "Africa/Johannesburg"
+    prompt: "Review current macro/news context, then scan Phantom Fund for London setups."
+  - name: pre-ny-astro
+    schedule: "20 16 * * 1-5"
+    timezone: "Africa/Johannesburg"
+    prompt: "Review current macro/news context, then scan Phantom Fund for NYSE setups."

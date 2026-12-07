@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "phantom-fund-astro"
+version = "0.1.0"
+description = "Deterministic Phantom SMC trading research and shadow execution package"
+requires-python = ">=3.11"
+dependencies = ["fastapi>=0.110", "uvicorn>=0.25", "fastmcp>=2.0", "scikit-learn>=1.3"]
+
+[project.optional-dependencies]
+windows-mt5 = ["MetaTrader5>=5.0; platform_system == 'Windows'"]
+test = ["pytest>=8.0", "httpx>=0.27"]
+
+[tool.setuptools.packages.find]
+include = ["phantom_fund*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

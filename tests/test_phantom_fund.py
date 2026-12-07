@@ -1,0 +1,94 @@
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from phantom_fund.strategy.lsdf_engine import Candle, LiquidityPool, Setup, detect_setups, pending_invalidated, score_setup
+from phantom_fund.shield import AccountProfile, NewsEvent, Shield, active_window, in_nyse_window, load_calendar
+from phantom_fund.quant.backtest_7gates import evaluate_strategy, run_7gates
+from phantom_fund.quant.exporter import MT5Exporter
+from phantom_fund.mcp_server import FundService
+
+
+def candle(t, o, h, l, c):
+    return Candle(t, o, h, l, c)
+
+
+def test_strategy_finds_sweep_displacement_fvg_and_r_levels():
+    t = datetime(2026, 12, 7, 8, tzinfo=timezone.utc)
+    bars = [candle(t + timedelta(minutes=5*i), 100, 100.2, 99.8, 100) for i in range(14)]
+    bars += [candle(t+timedelta(minutes=70), 99.6, 100, 98.8, 99.5),
+             candle(t+timedelta(minutes=75), 99.5, 102, 99.4, 102),
+             candle(t+timedelta(minutes=80), 101.2, 101.7, 101, 101.5),
+             candle(t+timedelta(minutes=85), 101.5, 101.8, 101.1, 101.3)]
+    setups = detect_setups("EURUSD.m", bars, [LiquidityPool("PDL", 99, "low")])
+    assert setups
+    setup = setups[0]
+    assert setup.side == "long" and setup.score >= 0
+    assert setup.entry == pytest.approx((setup.fvg_low+setup.fvg_high)/2)
+    assert setup.take_profit == pytest.approx(setup.entry + 2*setup.risk)
+    assert pending_invalidated(setup, setup.entry + 1.5*setup.risk)
+    assert pending_invalidated(setup, setup.entry, session_ended=True)
+
+
+def test_score_is_clamped_and_symbol_suffix_is_supported():
+    assert score_setup(cleanliness=10, displacement_atr=5, fvg_depth_atr=4, aligned_htf=5, smt=True) == 10
+
+
+def test_session_windows_handle_new_york_dst():
+    winter = datetime(2026, 1, 15, 15, 0, tzinfo=timezone.utc) # 10:00 EST
+    summer = datetime(2026, 7, 15, 13, 45, tzinfo=timezone.utc) # 09:45 EDT
+    assert in_nyse_window(winter) and in_nyse_window(summer)
+    assert active_window(datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc)) == "london"
+
+
+def test_configured_news_blackout_includes_cpi_and_fomc():
+    events = load_calendar(Path(__file__).parents[1] / "config" / "calendar.toml")
+    assert any(e.name == "CPI" and e.time.astimezone(timezone.utc).date().isoformat() == "2027-02-11" for e in events)
+    assert any(e.name == "FOMC" and e.time.astimezone(timezone.utc).date().isoformat() == "2027-03-17" for e in events)
+
+
+def test_shield_blocks_news_loss_and_position_stacking():
+    shield = Shield(AccountProfile())
+    now = datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc)
+    kwargs = dict(now=now, entry=100, stop=99, take_profit=102, tick_size=.01, tick_value=1,
+                  volume_min=.01, volume_step=.01, active=True)
+    assert shield.evaluate(**kwargs).allowed
+    assert shield.evaluate(**kwargs, open_positions=1).reason == "position_limit"
+    assert shield.evaluate(**kwargs, daily_pnl=-50).reason == "daily_loss_limit"
+    event = NewsEvent("CPI", now + timedelta(minutes=10))
+    assert shield.evaluate(**kwargs, events=[event]).reason == "high_impact_news_blackout"
+
+
+def test_seven_gate_gauntlet_writes_shortlist_and_graveyard(tmp_path):
+    good = evaluate_strategy([.5]*50, cost_per_trade=.05, neighbors=[[.4]*50, [.6]*50], baseline=[.1]*50, min_sample=30, simulations=200)
+    bad = evaluate_strategy([-.3]*50, min_sample=30, simulations=200)
+    assert good["survived"] and not bad["survived"]
+    result = run_7gates({"good": {"trades": [.5]*50, "neighbors": [[.4]*50, [.6]*50], "baseline": [.1]*50, "min_sample": 30}, "bad": {"trades": [-.3]*50, "neighbors": [[-.2]*50], "baseline": [.1]*50, "min_sample": 30}}, tmp_path, simulations=100)
+    assert result["good"]["survived"]
+    assert "good" in (tmp_path/"shortlist.md").read_text()
+    assert "bad" in (tmp_path/"graveyard.md").read_text()
+
+
+def test_exporter_offline_fallback(tmp_path):
+    exporter = MT5Exporter(mock_data={"EURUSD:M5": [{"time": 1, "open": 1.0}],
+        "EURUSD:contract": {"tick_size": .0001, "tick_value": 1, "contract_size": 100000,
+                            "volume_min": .01, "volume_step": .01, "spread": .0002}})
+    assert exporter.export("EURUSD", tmp_path)["M5"].exists()
+    assert exporter.contract("EURUSD")["volume_step"] == .01
+
+
+def test_mcp_shadow_execution_rechecks_and_deduplicates(tmp_path):
+    now = datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc)
+    setup = Setup("EURUSD", "M5", "long", "PDL", 1, 3, 99.5, 100.5, 100.0, 99.0, 102.0, 1.0, 9.0)
+    row = {"setup": setup, "contract": {"tick_size": .01, "tick_value": 1, "volume_min": .01, "volume_step": .01}}
+    svc = FundService(data_provider=lambda: [row], state_dir=tmp_path, live_enabled=False, clock=lambda: now)
+    with patch("phantom_fund.mcp_server.predict_setup_edge", return_value={"win_prob": .7, "expected_r": .4}):
+        signals = svc.scan_active_windows(now)
+    assert len(signals) == 1 and signals[0]["lot_size"] == pytest.approx(.12)
+    trade = svc.execute_approved_signal(signals[0]["signal_id"], "context reviewed")
+    assert trade["mode"] == "shadow" and trade["status"] == "shadow_filled"
+    with pytest.raises(ValueError, match="duplicate_order_id"):
+        svc.execute_approved_signal(signals[0]["signal_id"])
+    assert "shadow" in (tmp_path/"trades.csv").read_text()

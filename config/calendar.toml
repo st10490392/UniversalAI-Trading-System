@@ -1,0 +1,283 @@
+# Recurring NFP fallback plus dated BLS/Federal Reserve release schedule.
+# Release dates confirmed against the official BLS release calendar and Federal
+# Reserve FOMC calendar on 2026-12-07. Refresh when agencies publish updates.
+# Sources: https://www.bls.gov/schedule/news_release/empSit.htm
+#          https://www.bls.gov/schedule/news_release/cpi.htm
+#          https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm
+[[recurring]]
+name = "NFP"
+rule = "first_friday"
+local_time = "15:30"
+timezone = "Africa/Johannesburg"
+currency = "USD"
+impact = "high"
+
+[[recurring]]
+name = "CPI"
+rule = "dated_calendar"
+local_time = "15:30"
+timezone = "Africa/Johannesburg"
+currency = "USD"
+impact = "high"
+
+[[recurring]]
+name = "FOMC"
+rule = "dated_calendar"
+local_time = "21:00"
+timezone = "Africa/Johannesburg"
+currency = "USD"
+impact = "high"
+
+# CPI and NFP release at 08:30 America/New_York; zoneinfo handles US DST.
+[[events]]
+name = "CPI"
+date = "2026-12-10"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "FOMC"
+date = "2026-12-09"
+local_time = "14:00"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+
+# 2027 BLS Employment Situation releases (including agency holiday shifts).
+[[events]]
+name = "NFP"
+date = "2027-01-08"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "NFP"
+date = "2027-02-05"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "NFP"
+date = "2027-03-05"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "NFP"
+date = "2027-04-02"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "NFP"
+date = "2027-05-07"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "NFP"
+date = "2027-06-04"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "NFP"
+date = "2027-07-02"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "NFP"
+date = "2027-08-06"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "NFP"
+date = "2027-09-03"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "NFP"
+date = "2027-10-08"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "NFP"
+date = "2027-11-05"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "NFP"
+date = "2027-12-03"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+
+# 2027 CPI releases from BLS schedule.
+[[events]]
+name = "CPI"
+date = "2027-01-13"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "CPI"
+date = "2027-02-11"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "CPI"
+date = "2027-03-10"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "CPI"
+date = "2027-04-13"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "CPI"
+date = "2027-05-12"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "CPI"
+date = "2027-06-10"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "CPI"
+date = "2027-07-14"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "CPI"
+date = "2027-08-11"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "CPI"
+date = "2027-09-14"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "CPI"
+date = "2027-10-14"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "CPI"
+date = "2027-11-10"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "CPI"
+date = "2027-12-10"
+local_time = "08:30"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+
+# 2027 scheduled FOMC statement days at 14:00 ET; Oct is retained as a
+# conservative meeting-day blackout. Refresh this schedule after Fed updates.
+[[events]]
+name = "FOMC"
+date = "2027-01-27"
+local_time = "14:00"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "FOMC"
+date = "2027-03-17"
+local_time = "14:00"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "FOMC"
+date = "2027-04-28"
+local_time = "14:00"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "FOMC"
+date = "2027-06-09"
+local_time = "14:00"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "FOMC"
+date = "2027-07-28"
+local_time = "14:00"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "FOMC"
+date = "2027-09-15"
+local_time = "14:00"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "FOMC"
+date = "2027-10-27"
+local_time = "14:00"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "FOMC"
+date = "2027-11-17"
+local_time = "14:00"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
+[[events]]
+name = "FOMC"
+date = "2027-12-08"
+local_time = "14:00"
+timezone = "America/New_York"
+currency = "USD"
+impact = "high"
