@@ -1,14 +1,12 @@
 mcp_servers:
   phantom-fund:
-    command: "python"
-    args: ["-m", "phantom_fund.mcp_server"]
-    env:
-      LIVE_TRADING_ENABLED: "false"
-      FUND_STATE_DIR: "./fund_state"
+    url: "http://127.0.0.1:8000/mcp"
+    enabled: true
   headway-mt5:
     url: "http://127.0.0.1:22346/mcp"
     headers:
-      Authorization: "Bearer <token>"
+      Authorization: "Bearer ${MT5_MCP_TOKEN}"
+    enabled: true
 
 cron:
   - name: pre-london-astro

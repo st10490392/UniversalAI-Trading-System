@@ -13,3 +13,20 @@ daily_loss_fraction = 0.01
 max_drawdown_fraction = 0.05
 max_positions = 1
 max_trades_per_window = 1
+
+[accounts.headway_contest]
+balance = 60.31
+currency = "USD"
+account_login = 201145482
+server = "Headway-Real"
+account_type = "contest"
+leverage = 500
+risk_fraction = 1.0
+max_risk_per_trade = 5.0
+daily_loss_fraction = 0.01
+daily_loss_limit = 30.0
+max_drawdown_fraction = 0.05
+max_drawdown_loss = 45.0
+max_positions = 1
+max_trades_per_window = 1
+allowed_symbols = ["EURUSD", "GBPUSD"]

@@ -1,12 +1,31 @@
 """Headway MT5 execution adapter. It refuses to initialize unless explicitly enabled."""
 from __future__ import annotations
+from decimal import Decimal
 
 class MT5Bridge:
     def __init__(self, *, enabled: bool = False, terminal_path: str | None = None, login: int | None = None,
-                 password: str | None = None, server: str | None = None):
+                 password: str | None = None, server: str | None = None, expected_login: int | None = None,
+                 expected_server: str | None = None, expected_account_type: str | None = None,
+                 allowed_symbols: tuple[str, ...] | None = None, max_risk_per_trade: float | None = None):
         self.enabled, self.terminal_path = enabled, terminal_path
         self.login, self.password, self.server = login, password, server
+        self.expected_login, self.expected_server = expected_login, expected_server
+        self.expected_account_type = expected_account_type
+        self.allowed_symbols = tuple(allowed_symbols) if allowed_symbols is not None else None
+        self.max_risk_per_trade = max_risk_per_trade
         self.mt5 = None
+
+    def _account_matches(self, mt5) -> bool:
+        info = mt5.account_info()
+        if info is None or self.expected_login is None or int(info.login) != self.expected_login:
+            return False
+        if self.expected_server and str(info.server) != self.expected_server:
+            return False
+        if self.expected_account_type == "contest":
+            contest_mode = getattr(mt5, "ACCOUNT_TRADE_MODE_CONTEST", None)
+            if contest_mode is None or int(info.trade_mode) != int(contest_mode):
+                return False
+        return True
 
     def connect(self) -> bool:
         if not self.enabled: return False
@@ -17,16 +36,51 @@ class MT5Bridge:
         kwargs = {k:v for k,v in {"path": self.terminal_path, "login": self.login, "password": self.password,
                                   "server": self.server}.items() if v is not None}
         if not mt5.initialize(**kwargs): return False
+        if not self._account_matches(mt5):
+            mt5.shutdown()
+            return False
         self.mt5 = mt5
         return True
 
     def place_bracket(self, signal: dict, lot_size: float, comment: str = "phantom-fund"):
         if not self.enabled: raise RuntimeError("live MT5 bridge is disabled")
         if self.mt5 is None and not self.connect(): raise RuntimeError("live MT5 bridge could not connect")
+        if not self._account_matches(self.mt5):
+            raise PermissionError("active MT5 account no longer matches the verified contest account")
+        symbol = str(signal.get("broker_symbol", ""))
+        if not symbol or (self.allowed_symbols is not None and signal.get("symbol") not in self.allowed_symbols):
+            raise PermissionError("symbol_not_allowed_for_account")
+        if self.allowed_symbols is not None and symbol != signal.get("symbol"):
+            raise PermissionError("broker_symbol_mismatch")
+        if self.allowed_symbols is not None:
+            positions, orders = self.mt5.positions_get() or [], self.mt5.orders_get() or []
+            if len(positions) + len(orders) >= 1:
+                raise PermissionError("position_limit")
         side = signal["side"]
+        if side not in ("long", "short"):
+            raise PermissionError("invalid_order_side")
+        spec = self.mt5.symbol_info(symbol)
+        if spec is None or float(spec.trade_tick_size) <= 0 or float(spec.trade_tick_value) <= 0:
+            raise PermissionError("unverified_live_contract_spec")
+        volume_min, volume_step = float(spec.volume_min), float(spec.volume_step)
+        volume_max = float(getattr(spec, "volume_max", lot_size))
+        volume_units = float(lot_size) / volume_step if volume_step > 0 else -1
+        if (lot_size < volume_min or lot_size > volume_max or volume_units < 0 or
+                abs(volume_units - round(volume_units)) > 1e-8):
+            raise PermissionError("invalid_order_volume_step")
+        if self.max_risk_per_trade is not None:
+            distance = abs(Decimal(str(signal["entry"])) - Decimal(str(signal["stop_loss"])))
+            risk_cash = distance / Decimal(str(spec.trade_tick_size)) * Decimal(str(spec.trade_tick_value)) * Decimal(str(lot_size))
+            if risk_cash > Decimal(str(self.max_risk_per_trade)):
+                raise PermissionError("max_risk_per_trade_exceeded")
+        entry, stop, target = float(signal["entry"]), float(signal["stop_loss"]), float(signal["take_profit"])
+        risk = abs(entry - stop)
+        reward = target - entry if target > entry else entry - target
+        if risk <= 0 or abs(reward - 2 * risk) > max(1e-9, float(spec.trade_tick_size) * 0.5):
+            raise PermissionError("hard_2R_bracket_required")
         order_type = self.mt5.ORDER_TYPE_BUY_LIMIT if side == "long" else self.mt5.ORDER_TYPE_SELL_LIMIT
         order = {"action": self.mt5.TRADE_ACTION_PENDING, "symbol": signal["broker_symbol"], "volume": lot_size,
-                 "type": order_type, "price": signal["entry"], "sl": signal["stop_loss"], "tp": signal["take_profit"],
+                 "type": order_type, "price": entry, "sl": stop, "tp": target,
                  "deviation": 10, "magic": 730021, "comment": comment,
                  "type_time": self.mt5.ORDER_TIME_GTC, "type_filling": self.mt5.ORDER_FILLING_RETURN}
         result = self.mt5.order_send(order)

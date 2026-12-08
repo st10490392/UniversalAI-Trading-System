@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Iterable, Mapping
 from zoneinfo import ZoneInfo
 import tomllib
+from decimal import Decimal, ROUND_DOWN
 
 SAST = ZoneInfo("Africa/Johannesburg")
 NY = ZoneInfo("America/New_York")
@@ -16,9 +17,18 @@ NY = ZoneInfo("America/New_York")
 class AccountProfile:
     account_id: str = "default"
     balance: float = 5000.0
+    currency: str = "USD"
+    account_login: int | None = None
+    server: str | None = None
+    account_type: str | None = None
+    leverage: int | None = None
     risk_fraction: float = 0.0025
     daily_loss_fraction: float = 0.01
     max_drawdown_fraction: float = 0.05
+    max_risk_per_trade: float | None = None
+    daily_loss_limit: float | None = None
+    max_drawdown_loss: float | None = None
+    allowed_symbols: tuple[str, ...] = ("EURUSD", "GBPUSD", "XAUUSD", "NAS100", "US30", "SPX500")
     max_positions: int = 1
     max_trades_per_window: int = 1
 
@@ -28,6 +38,9 @@ class AccountProfile:
         values = data.get("accounts", {}).get(account_id)
         if not values:
             raise KeyError(f"account not configured: {account_id}")
+        values = dict(values)
+        if "allowed_symbols" in values:
+            values["allowed_symbols"] = tuple(values["allowed_symbols"])
         return cls(account_id=account_id, **values)
 
 
@@ -64,9 +77,11 @@ def active_window(moment: datetime) -> str | None:
     return None
 
 
-def news_blocked(moment: datetime, events: Iterable[NewsEvent], before: int = 30, after: int = 15) -> bool:
+def news_blocked(moment: datetime, events: Iterable[NewsEvent], before: int = 30, after: int = 15,
+                 currencies: Iterable[str] = ("USD", "EUR", "GBP")) -> bool:
     now = moment.astimezone(ZoneInfo("UTC"))
-    return any(e.currency == "USD" and e.impact.lower() == "high" and
+    currencies = {currency.upper() for currency in currencies}
+    return any(e.currency.upper() in currencies and e.impact.lower() == "high" and
                e.time.astimezone(ZoneInfo("UTC")) - timedelta(minutes=before) <= now <=
                e.time.astimezone(ZoneInfo("UTC")) + timedelta(minutes=after) for e in events)
 
@@ -102,18 +117,23 @@ def load_calendar(path: str | Path) -> list[NewsEvent]:
 
 def lot_size_for_risk(balance: float, risk_fraction: float, entry: float, stop: float,
                       tick_size: float, tick_value: float, volume_min: float, volume_step: float,
-                      volume_max: float | None = None) -> float:
+                      volume_max: float | None = None, risk_budget: float | None = None) -> float:
     if min(balance, risk_fraction, tick_size, tick_value, volume_min, volume_step) <= 0 or entry == stop:
         return 0.0
-    risk_cash = balance * risk_fraction
-    cash_per_lot = abs(entry - stop) / tick_size * tick_value
+    risk_cash = min(Decimal(str(balance)) * Decimal(str(risk_fraction)), Decimal(str(risk_budget))) \
+        if risk_budget is not None else Decimal(str(balance)) * Decimal(str(risk_fraction))
+    if risk_cash <= 0:
+        return 0.0
+    price_distance = abs(Decimal(str(entry)) - Decimal(str(stop)))
+    cash_per_lot = price_distance / Decimal(str(tick_size)) * Decimal(str(tick_value))
     raw = risk_cash / cash_per_lot
-    lots = (raw // volume_step) * volume_step
-    if lots < volume_min:
+    step = Decimal(str(volume_step))
+    lots = (raw / step).to_integral_value(rounding=ROUND_DOWN) * step
+    if lots < Decimal(str(volume_min)):
         return 0.0
     if volume_max is not None:
-        lots = min(lots, volume_max)
-    return round(lots, 8)
+        lots = min(lots, Decimal(str(volume_max)))
+    return round(float(lots), 8)
 
 
 class Shield:
@@ -136,10 +156,14 @@ class Shield:
             return RiskDecision(False, "position_limit")
         if trades_this_window >= p.max_trades_per_window:
             return RiskDecision(False, "session_trade_limit")
-        if daily_pnl <= -p.balance * p.daily_loss_fraction:
+        daily_limit = p.daily_loss_limit if p.daily_loss_limit is not None else p.balance * p.daily_loss_fraction
+        if daily_pnl <= -daily_limit:
             return RiskDecision(False, "daily_loss_limit")
-        if equity is not None and peak_equity is not None and peak_equity - equity >= p.balance * p.max_drawdown_fraction:
-            return RiskDecision(False, "drawdown_kill_switch")
+        if equity is not None:
+            if p.max_drawdown_loss is not None and p.balance - equity >= p.max_drawdown_loss:
+                return RiskDecision(False, "drawdown_kill_switch")
+            if p.max_drawdown_loss is None and peak_equity is not None and peak_equity - equity >= p.balance * p.max_drawdown_fraction:
+                return RiskDecision(False, "drawdown_kill_switch")
         if news_blocked(now, events):
             return RiskDecision(False, "high_impact_news_blackout")
         risk = abs(entry - stop)
@@ -150,7 +174,8 @@ class Shield:
             return RiskDecision(False, "invalid_long_bracket")
         if side == "short" and not (take_profit < entry < stop):
             return RiskDecision(False, "invalid_short_bracket")
-        lot = lot_size_for_risk(p.balance, p.risk_fraction, entry, stop, tick_size, tick_value, volume_min, volume_step)
+        lot = lot_size_for_risk(p.balance, p.risk_fraction, entry, stop, tick_size, tick_value,
+                                volume_min, volume_step, risk_budget=p.max_risk_per_trade)
         if lot <= 0:
             return RiskDecision(False, "minimum_volume_exceeds_risk_budget")
         # live_enabled is intentionally informational here; execution layer owns that gate.

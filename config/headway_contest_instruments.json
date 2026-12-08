@@ -1,0 +1,43 @@
+{
+  "account_login": 201145482,
+  "account_server": "Headway-Real",
+  "account_type": "contest",
+  "currency": "USD",
+  "verified_at_utc": "2026-12-08T07:47:41.303016Z",
+  "session_rule": "forex_day",
+  "allowed_symbols": [
+    {
+      "symbol": "EURUSD",
+      "asset_class": "forex",
+      "verified": true,
+      "tick_size": 1e-05,
+      "tick_value": 1.0,
+      "contract_size": 100000.0,
+      "volume_min": 0.01,
+      "volume_step": 0.01,
+      "spread": 7.00000000000145e-05
+    },
+    {
+      "symbol": "GBPUSD",
+      "asset_class": "forex",
+      "verified": true,
+      "tick_size": 1e-05,
+      "tick_value": 1.0,
+      "contract_size": 100000.0,
+      "volume_min": 0.01,
+      "volume_step": 0.01,
+      "spread": 8.000000000008001e-05
+    }
+  ],
+  "blocked_symbols": [
+    "XAUUSD",
+    "NAS100",
+    "NASDAQ-100",
+    "US30",
+    "DJ30",
+    "SPX500",
+    "US500"
+  ],
+  "balance": 60.31,
+  "leverage": 500
+}

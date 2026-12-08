@@ -1,19 +1,21 @@
 """Build approved scan candidates from terminal history, without submitting orders."""
 from __future__ import annotations
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from pathlib import Path
 from typing import Any
 
 from ..quant.exporter import MT5Exporter
 from .mt5_mcp_client import MT5MCPClient
 from ..strategy.lsdf_engine import Candle, detect_setups, equal_level_pools, previous_day_pools, tracked_session_pools
+from ..shield import SAST, active_window
 
 class MT5ScanProvider:
     def __init__(self, *, exporter: MT5Exporter | None = None, broker_suffix: str = "", bars_per_timeframe: int = 1200,
-                 baseline_equity: float = 5000.0):
+                 baseline_equity: float = 5000.0, allowed_symbols: tuple[str, ...] | None = None):
         self.exporter = exporter or MT5Exporter(mcp_client=MT5MCPClient.from_env())
         self.broker_suffix, self.bars_per_timeframe = broker_suffix, bars_per_timeframe
         self.baseline_equity = baseline_equity
+        self.allowed_symbols = tuple(allowed_symbols) if allowed_symbols is not None else None
 
     @staticmethod
     def _candles(rows: list[dict[str, Any]]) -> list[Candle]:
@@ -50,6 +52,8 @@ class MT5ScanProvider:
         pools_by_symbol: dict[str, list] = {}
         broker_names: dict[str, str] = {}
         for symbol in SYMBOLS:
+            if self.allowed_symbols is not None and symbol not in self.allowed_symbols:
+                continue
             broker_symbol = symbol + self.broker_suffix
             bars = {tf: self._candles(self.exporter.bars(broker_symbol, tf, self.bars_per_timeframe)) for tf in ("M5", "M15", "H1", "H4", "D1")}
             if len(bars["M5"]) < 30 or len(bars["M15"]) < 30: continue
@@ -69,7 +73,11 @@ class MT5ScanProvider:
                     try: price = self.exporter.current_price(broker_symbol)
                     except (ConnectionError, RuntimeError, OSError): price = None
                     price = price or bars[tf][-1].close
-                    output.append({**portfolio, "setup": setup, "contract": self.exporter.contract(broker_symbol) or {}, "broker_symbol": broker_symbol,
+                    spec = self.exporter.contract(broker_symbol) or {}
+                    if any(float(spec.get(key, 0) or 0) <= 0 for key in
+                           ("tick_size", "tick_value", "contract_size", "volume_min", "volume_step")):
+                        continue
+                    output.append({**portfolio, "setup": setup, "contract": spec, "broker_symbol": broker_symbol,
                                    "current_price": price,
                                    "features": {"score": setup.score, "atr": setup.atr, "fvg_width": setup.fvg_high-setup.fvg_low,
                                                 "displacement": setup.atr, "side_long": float(setup.side == "long")}})
@@ -93,15 +101,22 @@ class MT5ScanProvider:
             positions, orders = mt5.positions_get() or [], mt5.orders_get() or []
             open_positions = len(positions)+len(orders)
         now = datetime.now(timezone.utc)
-        today = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
+        today_sast = now.astimezone(SAST).date()
+        today = datetime.combine(today_sast, time.min, SAST).astimezone(timezone.utc)
         pnl = 0.0
         mt5 = self.exporter._mt5
+        window_trades = 0
         if mt5 is not None:
             deals = mt5.history_deals_get(today, now)
             if deals is None: return {}
             for deal in deals:
                 if getattr(deal, "type", -1) in (getattr(mt5, "DEAL_TYPE_BUY", 0), getattr(mt5, "DEAL_TYPE_SELL", 1)):
                     pnl += float(getattr(deal, "profit", 0)) + float(getattr(deal, "commission", 0)) + float(getattr(deal, "swap", 0))
+                entry = getattr(deal, "entry", None)
+                if entry in (getattr(mt5, "DEAL_ENTRY_IN", 0), getattr(mt5, "DEAL_ENTRY_INOUT", 2)):
+                    stamp = datetime.fromtimestamp(float(getattr(deal, "time", 0)), timezone.utc)
+                    if active_window(stamp) == active_window(now) and active_window(now) is not None:
+                        window_trades += 1
         else:
             pnl = float(account.get("daily_pnl", 0) or 0)
         peak_path = Path("fund_state") / f"peak_equity_{login}.txt"
@@ -111,4 +126,5 @@ class MT5ScanProvider:
         position_rows = [p._asdict() if hasattr(p, "_asdict") else p for p in positions]
         return {"open_positions": open_positions, "daily_pnl": pnl + (equity - balance),
                 "equity": equity, "peak_equity": peak, "balance": balance,
-                "mt5_positions": position_rows, "account_login": login, "risk_data_complete": True}
+                "mt5_positions": position_rows, "account_login": login, "trades_this_window": window_trades,
+                "risk_data_complete": True}

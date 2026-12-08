@@ -73,6 +73,8 @@ class MT5Exporter:
             if info is None: return {}
             positions, orders = self._mt5.positions_get() or [], self._mt5.orders_get() or []
             return {"balance": float(info.balance), "equity": float(info.equity), "account_login": int(info.login),
+                    "server": str(info.server), "currency": str(info.currency), "leverage": int(info.leverage),
+                    "trade_mode": int(info.trade_mode), "account_name": str(info.name),
                     "open_positions": len(positions)+len(orders), "mt5_positions": [p._asdict() for p in positions]}
         if self._mcp_connected:
             return self.mcp_client.account_status()

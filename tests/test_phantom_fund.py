@@ -61,6 +61,52 @@ def test_shield_blocks_news_loss_and_position_stacking():
     assert shield.evaluate(**kwargs, events=[event]).reason == "high_impact_news_blackout"
 
 
+def test_headway_contest_profile_enforces_cash_caps_and_forex_allowlist(tmp_path):
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
+    assert profile.account_login == 201145482 and profile.currency == "USD"
+    assert profile.allowed_symbols == ("EURUSD", "GBPUSD")
+    shield = Shield(profile)
+    now = datetime(2026, 12, 8, 8, 0, tzinfo=timezone.utc)
+    kwargs = dict(now=now, entry=1.1, stop=1.099, take_profit=1.102, tick_size=.00001,
+                  tick_value=1.0, volume_min=.01, volume_step=.01, active=True, live_enabled=True)
+    decision = shield.evaluate(**kwargs)
+    assert decision.allowed and decision.lot_size == pytest.approx(.05)
+    from decimal import Decimal
+    risk = abs(Decimal(str(kwargs["entry"]))-Decimal(str(kwargs["stop"]))) / Decimal(str(kwargs["tick_size"]))
+    assert Decimal(str(decision.lot_size)) * risk * Decimal(str(kwargs["tick_value"])) <= Decimal("5.00")
+    too_wide = {**kwargs, "stop": 1.09499, "take_profit": 1.11002}
+    assert shield.evaluate(**too_wide).reason == "minimum_volume_exceeds_risk_budget"
+    assert shield.evaluate(**kwargs, daily_pnl=-30.0).reason == "daily_loss_limit"
+    assert shield.evaluate(**kwargs, equity=15.31).reason == "drawdown_kill_switch"
+    event = NewsEvent("UK red-folder", now + timedelta(minutes=10), currency="GBP")
+    assert shield.evaluate(**kwargs, events=[event]).reason == "high_impact_news_blackout"
+
+
+def test_headway_contest_scan_rejects_non_forex_symbols(tmp_path):
+    from unittest.mock import patch
+    now = datetime(2026, 12, 8, 8, 0, tzinfo=timezone.utc)
+    setup = Setup("US30", "M5", "long", "PDL", 1, 3, 99.5, 100.5, 100, 99, 102, 1, 9)
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
+    svc = FundService(data_provider=lambda: [{"setup": setup, "contract": {"tick_size": .01, "tick_value": .1,
+        "volume_min": .01, "volume_step": .01}}], state_dir=tmp_path, profile=profile, live_enabled=False, clock=lambda: now)
+    with patch("phantom_fund.mcp_server.predict_setup_edge", return_value={"win_prob": .7, "expected_r": .4}):
+        assert svc.scan_active_windows(now) == []
+
+
+def test_live_mt5_bridge_requires_the_verified_contest_account():
+    from types import SimpleNamespace
+    from phantom_fund.bridge.mt5_bridge import MT5Bridge
+    bridge = MT5Bridge(enabled=True, expected_login=201145482, expected_server="Headway-Real",
+                       expected_account_type="contest", allowed_symbols=("EURUSD", "GBPUSD"))
+    mt5 = SimpleNamespace(ACCOUNT_TRADE_MODE_CONTEST=1,
+        account_info=lambda: SimpleNamespace(login=201145482, server="Headway-Real", trade_mode=1))
+    assert bridge._account_matches(mt5)
+    mt5.account_info = lambda: SimpleNamespace(login=201145482, server="Headway-Real", trade_mode=2)
+    assert not bridge._account_matches(mt5)
+    mt5.account_info = lambda: SimpleNamespace(login=123, server="Headway-Real", trade_mode=1)
+    assert not bridge._account_matches(mt5)
+
+
 def test_seven_gate_gauntlet_writes_shortlist_and_graveyard(tmp_path):
     good = evaluate_strategy([.5]*50, cost_per_trade=.05, neighbors=[[.4]*50, [.6]*50], baseline=[.1]*50, min_sample=30, simulations=200)
     bad = evaluate_strategy([-.3]*50, min_sample=30, simulations=200)
