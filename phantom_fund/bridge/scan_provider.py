@@ -5,12 +5,15 @@ from pathlib import Path
 from typing import Any
 
 from ..quant.exporter import MT5Exporter
+from .mt5_mcp_client import MT5MCPClient
 from ..strategy.lsdf_engine import Candle, detect_setups, equal_level_pools, previous_day_pools, tracked_session_pools
 
 class MT5ScanProvider:
-    def __init__(self, *, exporter: MT5Exporter | None = None, broker_suffix: str = "", bars_per_timeframe: int = 1200):
-        self.exporter = exporter or MT5Exporter()
+    def __init__(self, *, exporter: MT5Exporter | None = None, broker_suffix: str = "", bars_per_timeframe: int = 1200,
+                 baseline_equity: float = 5000.0):
+        self.exporter = exporter or MT5Exporter(mcp_client=MT5MCPClient.from_env())
         self.broker_suffix, self.bars_per_timeframe = broker_suffix, bars_per_timeframe
+        self.baseline_equity = baseline_equity
 
     @staticmethod
     def _candles(rows: list[dict[str, Any]]) -> list[Candle]:
@@ -19,6 +22,9 @@ class MT5ScanProvider:
         for row in rows:
             stamp = row.get("time")
             if isinstance(stamp, (int, float)): stamp = datetime.fromtimestamp(stamp, timezone.utc)
+            elif isinstance(stamp, str):
+                try: stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                except ValueError: continue
             elif isinstance(stamp, datetime) and stamp.tzinfo is None: stamp = stamp.replace(tzinfo=timezone.utc)
             if not isinstance(stamp, datetime): continue
             result.append(Candle(stamp, float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]), float(row.get("tick_volume", 0))))
@@ -38,6 +44,8 @@ class MT5ScanProvider:
         if self.exporter._mt5 is None and not self.exporter.connect(): return []
         from ..strategy.lsdf_engine import SYMBOLS
         portfolio = self.portfolio_status()
+        if not portfolio or not portfolio.get("risk_data_complete", False):
+            return []
         bars_by_symbol: dict[str, dict[str, list[Candle]]] = {}
         pools_by_symbol: dict[str, list] = {}
         broker_names: dict[str, str] = {}
@@ -58,9 +66,9 @@ class MT5ScanProvider:
             for tf in ("M5", "M15"):
                 for setup in detect_setups(symbol, bars[tf], pools, timeframe=tf, htf={"D1": bars["D1"], "H4": bars["H4"], "W1": self._weekly(bars["D1"])},
                                             related=related, related_pools=related_pools):
-                    mt5 = self.exporter._mt5
-                    tick = mt5.symbol_info_tick(broker_symbol) if mt5 else None
-                    price = ((tick.bid + tick.ask) / 2) if tick else bars[tf][-1].close
+                    try: price = self.exporter.current_price(broker_symbol)
+                    except (ConnectionError, RuntimeError, OSError): price = None
+                    price = price or bars[tf][-1].close
                     output.append({**portfolio, "setup": setup, "contract": self.exporter.contract(broker_symbol) or {}, "broker_symbol": broker_symbol,
                                    "current_price": price,
                                    "features": {"score": setup.score, "atr": setup.atr, "fvg_width": setup.fvg_high-setup.fvg_low,
@@ -69,25 +77,38 @@ class MT5ScanProvider:
 
     def portfolio_status(self) -> dict:
         """Read terminal equity, open positions, and today's realized deal PnL."""
-        mt5 = self.exporter._mt5
-        if mt5 is None:
+        if self.exporter._mt5 is None and not self.exporter._mcp_connected:
             if not self.exporter.connect(): return {}
+        if self.exporter._mt5 is None:
+            account = self.exporter.account_status()
+            if not account or not account.get("risk_data_complete", False): return {}
+            equity = float(account.get("equity", 0)); balance = float(account.get("balance", 0))
+            login = int(account.get("account_login", 0)); open_positions = int(account.get("open_positions", 0))
+            positions = account.get("mt5_positions", [])
+        else:
             mt5 = self.exporter._mt5
-        info = mt5.account_info()
-        if info is None: return {}
+            info = mt5.account_info()
+            if info is None: return {}
+            equity, balance, login = float(info.equity), float(info.balance), int(info.login)
+            positions, orders = mt5.positions_get() or [], mt5.orders_get() or []
+            open_positions = len(positions)+len(orders)
         now = datetime.now(timezone.utc)
         today = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
-        deals = mt5.history_deals_get(today, now) or []
         pnl = 0.0
-        for deal in deals:
-            if getattr(deal, "type", -1) in (getattr(mt5, "DEAL_TYPE_BUY", 0), getattr(mt5, "DEAL_TYPE_SELL", 1)):
-                pnl += float(getattr(deal, "profit", 0)) + float(getattr(deal, "commission", 0)) + float(getattr(deal, "swap", 0))
-        equity = float(info.equity)
-        peak_path = Path("fund_state") / f"peak_equity_{int(info.login)}.txt"
-        try: peak = max(equity, float(peak_path.read_text(encoding="utf-8")))
-        except (OSError, ValueError): peak = equity
+        mt5 = self.exporter._mt5
+        if mt5 is not None:
+            deals = mt5.history_deals_get(today, now)
+            if deals is None: return {}
+            for deal in deals:
+                if getattr(deal, "type", -1) in (getattr(mt5, "DEAL_TYPE_BUY", 0), getattr(mt5, "DEAL_TYPE_SELL", 1)):
+                    pnl += float(getattr(deal, "profit", 0)) + float(getattr(deal, "commission", 0)) + float(getattr(deal, "swap", 0))
+        else:
+            pnl = float(account.get("daily_pnl", 0) or 0)
+        peak_path = Path("fund_state") / f"peak_equity_{login}.txt"
+        try: peak = max(equity, self.baseline_equity, float(peak_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError): peak = max(equity, self.baseline_equity)
         peak_path.parent.mkdir(parents=True, exist_ok=True); peak_path.write_text(str(peak), encoding="utf-8")
-        positions = mt5.positions_get() or []
-        return {"open_positions": len(positions), "daily_pnl": pnl + (equity - float(info.balance)),
-                "equity": equity, "peak_equity": peak, "balance": float(info.balance),
-                "mt5_positions": [p._asdict() for p in positions], "account_login": int(info.login)}
+        position_rows = [p._asdict() if hasattr(p, "_asdict") else p for p in positions]
+        return {"open_positions": open_positions, "daily_pnl": pnl + (equity - balance),
+                "equity": equity, "peak_equity": peak, "balance": balance,
+                "mt5_positions": position_rows, "account_login": login, "risk_data_complete": True}

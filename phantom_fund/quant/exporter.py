@@ -8,25 +8,35 @@ TIMEFRAMES = ("M5", "M15", "H1", "H4", "D1")
 
 
 class MT5Exporter:
-    def __init__(self, terminal_path: str | None = None, mock_data: dict[str, list[dict[str, Any]]] | None = None):
+    def __init__(self, terminal_path: str | None = None, mock_data: dict[str, list[dict[str, Any]]] | None = None, mcp_client=None):
         self.terminal_path, self.mock_data = terminal_path, mock_data or {}
         self._mt5 = None
+        self.mcp_client = mcp_client
+        self._mcp_connected = False
 
     def connect(self) -> bool:
         try:
             import MetaTrader5 as mt5  # type: ignore
             initialized = mt5.initialize(path=self.terminal_path) if self.terminal_path else mt5.initialize()
-            if not initialized:
-                return False
-            self._mt5 = mt5
-            return True
-        except (ImportError, OSError):
-            return False
+            if initialized:
+                self._mt5 = mt5
+                return True
+        except (ImportError, OSError, RuntimeError):
+            pass
+        if self.mcp_client is not None:
+            try:
+                self._mcp_connected = bool(self.mcp_client.connect())
+            except (OSError, RuntimeError, ConnectionError):
+                self._mcp_connected = False
+            return self._mcp_connected
+        return False
 
     def bars(self, symbol: str, timeframe: str, count: int = 5000) -> list[dict[str, Any]]:
         if timeframe not in TIMEFRAMES:
             raise ValueError(f"unsupported timeframe: {timeframe}")
         if self._mt5 is None:
+            if self._mcp_connected:
+                return self.mcp_client.bars(symbol, timeframe, count)
             return list(self.mock_data.get(f"{symbol}:{timeframe}", []))[-count:]
         tf = getattr(self._mt5, f"TIMEFRAME_{timeframe}")
         rows = self._mt5.copy_rates_from_pos(symbol, tf, 0, count)
@@ -37,6 +47,8 @@ class MT5Exporter:
         return [dict(x) for x in rows]
 
     def contract(self, symbol: str) -> dict[str, float] | None:
+        if self._mt5 is None and self._mcp_connected:
+            return self.mcp_client.contract(symbol)
         if self._mt5 is None:
             return self.mock_data.get(f"{symbol}:contract")
         info = self._mt5.symbol_info(symbol)
@@ -46,6 +58,25 @@ class MT5Exporter:
         return {"tick_size": float(info.trade_tick_size), "tick_value": float(info.trade_tick_value),
                 "contract_size": float(info.trade_contract_size), "volume_min": float(info.volume_min),
                 "volume_step": float(info.volume_step), "spread": float(tick.ask-tick.bid) if tick else 0.0}
+
+    def current_price(self, symbol: str) -> float | None:
+        if self._mt5 is not None:
+            tick = self._mt5.symbol_info_tick(symbol)
+            return (float(tick.bid)+float(tick.ask))/2 if tick else None
+        if self._mcp_connected:
+            return self.mcp_client.current_price(symbol)
+        return None
+
+    def account_status(self) -> dict:
+        if self._mt5 is not None:
+            info = self._mt5.account_info()
+            if info is None: return {}
+            positions, orders = self._mt5.positions_get() or [], self._mt5.orders_get() or []
+            return {"balance": float(info.balance), "equity": float(info.equity), "account_login": int(info.login),
+                    "open_positions": len(positions)+len(orders), "mt5_positions": [p._asdict() for p in positions]}
+        if self._mcp_connected:
+            return self.mcp_client.account_status()
+        return {}
 
     def export(self, symbol: str, output_dir: str | Path, count: int = 5000) -> dict[str, Path]:
         target = Path(output_dir); target.mkdir(parents=True, exist_ok=True)
@@ -68,3 +99,6 @@ class MT5Exporter:
     def close(self) -> None:
         if self._mt5:
             self._mt5.shutdown(); self._mt5 = None
+        if self.mcp_client is not None:
+            self.mcp_client.close()
+        self._mcp_connected = False

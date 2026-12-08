@@ -92,3 +92,27 @@ def test_mcp_shadow_execution_rechecks_and_deduplicates(tmp_path):
     with pytest.raises(ValueError, match="duplicate_order_id"):
         svc.execute_approved_signal(signals[0]["signal_id"])
     assert "shadow" in (tmp_path/"trades.csv").read_text()
+
+
+def test_full_shadow_dry_run_writes_both_session_audits(tmp_path):
+    from phantom_fund.cli import shadow_dry_run
+    result = shadow_dry_run(tmp_path)
+    assert result["ready"] and result["live_trading_enabled"] is False
+    assert [cycle["window"] for cycle in result["cycles"]] == ["london", "nyse"]
+    assert all(cycle["shadow_fill"] and cycle["symbols_processed"] == 6 for cycle in result["cycles"])
+    assert len((tmp_path/"trades.csv").read_text(encoding="utf-8").splitlines()) == 3
+    assert "London" in (tmp_path/"learning.md").read_text(encoding="utf-8")
+
+
+def test_signal_hub_never_issues_executable_directives_in_shadow(monkeypatch):
+    from fastapi.testclient import TestClient
+    from phantom_fund.hub_api import app, service as hub_service
+    monkeypatch.setenv("HUB_TOKEN_headway_demo", "receiver-token")
+    monkeypatch.setattr(hub_service, "live_enabled", False)
+    hub_service.signals["shadow-only"] = {"signal_id": "shadow-only", "symbol": "EURUSD", "side": "long",
+        "entry": 1.1, "stop_loss": 1.0, "take_profit": 1.3, "score": 9.0, "created_at": "now",
+        "status": "approved", "contract": {"tick_size": .01, "tick_value": 1, "volume_min": .01, "volume_step": .01}}
+    response = TestClient(app).get("/v1/directives", headers={"Authorization": "Bearer receiver-token"})
+    assert response.status_code == 200
+    assert response.json() == {"mode": "shadow", "directives": []}
+    hub_service.signals.pop("shadow-only", None)

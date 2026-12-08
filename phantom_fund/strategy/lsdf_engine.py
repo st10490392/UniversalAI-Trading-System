@@ -153,21 +153,25 @@ def score_setup(*, cleanliness: float, displacement_atr: float, fvg_depth_atr: f
 def smt_divergence(symbol: str, candles: Mapping[str, Sequence[Candle]], pools: Mapping[str, Sequence[LiquidityPool]]) -> bool:
     groups = (("EURUSD", "GBPUSD"), ("NAS100", "SPX500", "US30"))
     group = next((g for g in groups if symbol in g), ())
-    if len(group) < 2 or symbol not in candles:
-        return False
-    current = candles[symbol]
-    if not current:
+    # `candles` intentionally maps only the correlated peers; the candidate's
+    # own bars are already being evaluated by the caller.
+    if len(group) < 2 or not any(peer in candles and candles[peer] for peer in group if peer != symbol):
         return False
     for peer in group:
         if peer == symbol or peer not in candles or not candles[peer]:
             continue
-        peer_levels = [p.price for p in pools.get(peer, ())]
         bars = candles[peer][-4:]
-        if any(b.high > level or b.low < level for b in bars for level in peer_levels):
-            continue
-        if any(abs(b.high - p.price) < max(1e-9, p.price * 0.0002) or abs(b.low - p.price) < max(1e-9, p.price * 0.0002)
-               for b in bars for p in pools.get(peer, ()) if p.name in ("BSL", "SSL")):
-            return True
+        for pool in pools.get(peer, ()):
+            if pool.name == "BSL":
+                held = all(b.high <= pool.price for b in bars)
+                touched = any(abs(b.high - pool.price) <= max(1e-9, pool.price * 0.0002) for b in bars)
+            elif pool.name == "SSL":
+                held = all(b.low >= pool.price for b in bars)
+                touched = any(abs(b.low - pool.price) <= max(1e-9, pool.price * 0.0002) for b in bars)
+            else:
+                continue
+            if held and touched:
+                return True
     return False
 
 

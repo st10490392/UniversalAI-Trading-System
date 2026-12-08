@@ -11,7 +11,8 @@ dependencies = ["fastapi>=0.110", "uvicorn>=0.25", "fastmcp>=2.0", "scikit-learn
 
 [project.optional-dependencies]
 windows-mt5 = ["MetaTrader5>=5.0; platform_system == 'Windows'"]
-test = ["pytest>=8.0", "httpx>=0.27"]
+test = ["pytest>=8.0", "httpx>=0.27", "numpy>=1.26", "pandas>=2.0"]
+research = ["numpy>=1.26", "pandas>=2.0", "lightgbm>=4.0"]
 
 [tool.setuptools.packages.find]
 include = ["phantom_fund*"]

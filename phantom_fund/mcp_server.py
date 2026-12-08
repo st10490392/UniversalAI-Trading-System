@@ -23,14 +23,12 @@ class FundService:
     def __init__(self, *, data_provider: Callable | None = None, state_dir: str | Path = STATE_DIR,
                  profile: AccountProfile | None = None, live_enabled: bool | None = None, mt5_bridge=None,
                  calendar_path: str | Path = "config/calendar.toml", clock: Callable | None = None):
-        self.data_provider = data_provider or MT5ScanProvider()
-        self.state_dir = Path(state_dir); self.state_dir.mkdir(parents=True, exist_ok=True)
-        if profile is None and Path("config/accounts.toml").exists():
-            account_id = os.getenv("FUND_ACCOUNT_ID", "default")
-            profile = AccountProfile.from_toml("config/accounts.toml", account_id)
         if profile is None and Path("config/accounts.toml").exists():
             profile = AccountProfile.from_toml("config/accounts.toml", os.getenv("FUND_ACCOUNT_ID", "default"))
         self.profile = profile or AccountProfile(); self.shield = Shield(self.profile)
+        self.data_provider = data_provider or MT5ScanProvider(baseline_equity=self.profile.balance,
+                                                              broker_suffix=os.getenv("MT5_SYMBOL_SUFFIX", ""))
+        self.state_dir = Path(state_dir); self.state_dir.mkdir(parents=True, exist_ok=True)
         self.live_enabled = LIVE_TRADING_ENABLED if live_enabled is None else live_enabled
         self.mt5_bridge, self.calendar_path = mt5_bridge, Path(calendar_path)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
@@ -87,6 +85,7 @@ class FundService:
             if signal["score"] < 8: raise PermissionError("score_below_threshold")
             record = next((r for r in self.data_provider() if getattr(r.get("setup"), "signal_id", None) == signal_id), None)
             if not record: raise PermissionError("signal_no_longer_present")
+            setup = record["setup"]
             spec = record.get("contract", {})
             decision = self.shield.evaluate(now=now, entry=signal["entry"], stop=signal["stop_loss"], take_profit=signal["take_profit"],
                 tick_size=spec.get("tick_size", 0), tick_value=spec.get("tick_value", 0), volume_min=spec.get("volume_min", 0),
@@ -162,6 +161,11 @@ except ImportError:
 
 def main():
     if mcp is None: raise RuntimeError("Install the optional fastmcp dependency to run the MCP server")
-    mcp.run()
+    transport = os.getenv("PHANTOM_MCP_TRANSPORT", "stdio")
+    if transport in ("http", "streamable-http"):
+        mcp.run(transport=transport, host=os.getenv("PHANTOM_MCP_HOST", "127.0.0.1"),
+               port=int(os.getenv("PHANTOM_MCP_PORT", "8000")))
+    else:
+        mcp.run()
 
 if __name__ == "__main__": main()
