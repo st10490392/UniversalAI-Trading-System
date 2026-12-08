@@ -1,0 +1,4 @@
+[mcp_servers.headway_mt5]
+url = "http://127.0.0.1:22346/mcp"
+bearer_token_env_var = "MT5_MCP_TOKEN"
+enabled = true
