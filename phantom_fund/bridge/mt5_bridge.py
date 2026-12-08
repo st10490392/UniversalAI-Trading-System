@@ -1,18 +1,24 @@
 """Headway MT5 execution adapter. It refuses to initialize unless explicitly enabled."""
 from __future__ import annotations
+from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
+import math
+from ..shield import NY, SAST, active_window
 
 class MT5Bridge:
     def __init__(self, *, enabled: bool = False, terminal_path: str | None = None, login: int | None = None,
                  password: str | None = None, server: str | None = None, expected_login: int | None = None,
                  expected_server: str | None = None, expected_account_type: str | None = None,
-                 allowed_symbols: tuple[str, ...] | None = None, max_risk_per_trade: float | None = None):
+                 allowed_symbols: tuple[str, ...] | None = None, max_risk_per_trade: float | None = None,
+                 max_spread_risk_fraction: float = 0.10):
         self.enabled, self.terminal_path = enabled, terminal_path
         self.login, self.password, self.server = login, password, server
         self.expected_login, self.expected_server = expected_login, expected_server
         self.expected_account_type = expected_account_type
         self.allowed_symbols = tuple(allowed_symbols) if allowed_symbols is not None else None
         self.max_risk_per_trade = max_risk_per_trade
+        self.max_spread_risk_fraction = max_spread_risk_fraction
+        self.clock = lambda: datetime.now(timezone.utc)
         self.mt5 = None
 
     def _account_matches(self, mt5) -> bool:
@@ -53,12 +59,30 @@ class MT5Bridge:
         if self.allowed_symbols is not None and symbol != signal.get("symbol"):
             raise PermissionError("broker_symbol_mismatch")
         if self.allowed_symbols is not None:
-            positions, orders = self.mt5.positions_get() or [], self.mt5.orders_get() or []
+            positions, orders = self.mt5.positions_get(), self.mt5.orders_get()
+            if positions is None or orders is None:
+                raise PermissionError("position_state_unavailable")
             if len(positions) + len(orders) >= 1:
                 raise PermissionError("position_limit")
         side = signal["side"]
         if side not in ("long", "short"):
             raise PermissionError("invalid_order_side")
+        now = self.clock()
+        try:
+            expiry = datetime.fromisoformat(signal.get("expires_at", ""))
+        except (TypeError, ValueError):
+            raise PermissionError("signal_expired") from None
+        if expiry.tzinfo is None or expiry <= now or expiry > now + timedelta(minutes=15):
+            raise PermissionError("signal_expired")
+        window = active_window(now)
+        if now.astimezone(SAST).weekday() >= 5 or not window or signal.get("window") != window:
+            raise PermissionError("session_window_closed")
+        zone, end = (SAST, time(12)) if window == "london" else (NY, time(11))
+        expiry = min(expiry, datetime.combine(now.astimezone(zone).date(), end, zone))
+        numeric = [signal.get(key) for key in ("entry", "stop_loss", "take_profit")] + [lot_size]
+        if any(not isinstance(value, (int, float)) or isinstance(value, bool) or
+               not math.isfinite(value) or value <= 0 for value in numeric):
+            raise PermissionError("invalid_order_values")
         spec = self.mt5.symbol_info(symbol)
         if spec is None or float(spec.trade_tick_size) <= 0 or float(spec.trade_tick_value) <= 0:
             raise PermissionError("unverified_live_contract_spec")
@@ -78,11 +102,29 @@ class MT5Bridge:
         reward = target - entry if target > entry else entry - target
         if risk <= 0 or abs(reward - 2 * risk) > max(1e-9, float(spec.trade_tick_size) * 0.5):
             raise PermissionError("hard_2R_bracket_required")
+        if not ((stop < entry < target) if side == "long" else (target < entry < stop)):
+            raise PermissionError("invalid_directional_bracket")
+        quote = self.mt5.symbol_info_tick(symbol)
+        bid, ask = float(getattr(quote, "bid", 0)), float(getattr(quote, "ask", 0))
+        stamp = float(getattr(quote, "time_msc", 0)) / 1000
+        if not stamp:
+            stamp = float(getattr(quote, "time", 0))
+        if (not all(math.isfinite(value) for value in (bid, ask, stamp)) or
+            bid <= 0 or ask < bid or not -5 <= now.timestamp() - stamp <= 30):
+            raise PermissionError("stale_or_invalid_quote")
+        if ask - bid > risk * self.max_spread_risk_fraction:
+            raise PermissionError("spread_exceeds_risk_limit")
+        if (side == "long" and entry >= ask) or (side == "short" and entry <= bid):
+            raise PermissionError("pending_entry_crossed_market")
         order_type = self.mt5.ORDER_TYPE_BUY_LIMIT if side == "long" else self.mt5.ORDER_TYPE_SELL_LIMIT
         order = {"action": self.mt5.TRADE_ACTION_PENDING, "symbol": signal["broker_symbol"], "volume": lot_size,
                  "type": order_type, "price": entry, "sl": stop, "tp": target,
                  "deviation": 10, "magic": 730021, "comment": comment,
-                 "type_time": self.mt5.ORDER_TIME_GTC, "type_filling": self.mt5.ORDER_FILLING_RETURN}
+                 "type_time": self.mt5.ORDER_TIME_SPECIFIED, "expiration": int(expiry.timestamp()),
+                 "type_filling": self.mt5.ORDER_FILLING_RETURN}
+        check = self.mt5.order_check(order)
+        if check is None or check.retcode != 0:
+            raise PermissionError("order_check_failed")
         result = self.mt5.order_send(order)
         if result is None or result.retcode not in (self.mt5.TRADE_RETCODE_DONE, self.mt5.TRADE_RETCODE_PLACED):
             raise RuntimeError(f"MT5 order rejected: {getattr(result, 'comment', 'no result')}")

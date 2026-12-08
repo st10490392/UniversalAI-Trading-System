@@ -1,6 +1,10 @@
+# Future combined-hub deployment template; do not overwrite today's live config.
+# Run one uvicorn worker so MCP scans and receiver polling share one cache.
 mcp_servers:
   phantom-fund:
-    url: "http://127.0.0.1:8000/mcp"
+    url: "http://127.0.0.1:8000/mcp/"
+    headers:
+      Authorization: "Bearer ${HUB_MCP_TOKEN}"
     enabled: true
   headway-mt5:
     url: "http://127.0.0.1:22346/mcp"
@@ -8,12 +12,6 @@ mcp_servers:
       Authorization: "Bearer ${MT5_MCP_TOKEN}"
     enabled: true
 
-cron:
-  - name: pre-london-astro
-    schedule: "35 9 * * 1-5"
-    timezone: "Africa/Johannesburg"
-    prompt: "Review current macro/news context, then scan Phantom Fund for London setups."
-  - name: pre-ny-astro
-    schedule: "20 16 * * 1-5"
-    timezone: "Africa/Johannesburg"
-    prompt: "Review current macro/news context, then scan Phantom Fund for NYSE setups."
+# Scheduled jobs are managed with `hermes cron` / `cronjob_manage`, not
+# a config.yaml cron list. See OPERATIONS.md for the six-role schedule.
+# Apply settings via `hermes config set`; do not overwrite a live config.

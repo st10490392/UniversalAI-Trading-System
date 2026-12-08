@@ -57,7 +57,8 @@ class MT5Exporter:
         tick = self._mt5.symbol_info_tick(symbol)
         return {"tick_size": float(info.trade_tick_size), "tick_value": float(info.trade_tick_value),
                 "contract_size": float(info.trade_contract_size), "volume_min": float(info.volume_min),
-                "volume_step": float(info.volume_step), "spread": float(tick.ask-tick.bid) if tick else 0.0}
+                "volume_step": float(info.volume_step), "volume_max": float(getattr(info, "volume_max", 0)),
+                "spread": float(tick.ask-tick.bid) if tick else 0.0}
 
     def current_price(self, symbol: str) -> float | None:
         if self._mt5 is not None:

@@ -15,6 +15,10 @@ max_positions = 1
 max_trades_per_window = 1
 
 [accounts.headway_contest]
+active = true
+mode = "live"
+live_trading_enabled = true
+max_spread_risk_fraction = 0.10
 balance = 60.31
 currency = "USD"
 account_login = 201145482
@@ -30,3 +34,20 @@ max_drawdown_loss = 45.0
 max_positions = 1
 max_trades_per_window = 1
 allowed_symbols = ["EURUSD", "GBPUSD"]
+
+[accounts.funded_5k]
+active = true
+mode = "hub"
+live_trading_enabled = false
+max_spread_risk_fraction = 0.10
+balance = 5000.0
+currency = "USD"
+risk_fraction = 0.0025
+max_risk_per_trade = 12.50
+daily_loss_fraction = 0.01
+daily_loss_limit = 50.00
+max_drawdown_fraction = 0.05
+max_drawdown_loss = 250.00
+max_positions = 1
+max_trades_per_window = 1
+allowed_symbols = ["EURUSD", "GBPUSD", "XAUUSD", "NASDAQ-100", "DJ30", "US500"]

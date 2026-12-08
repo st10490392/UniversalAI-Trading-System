@@ -225,7 +225,8 @@ class MT5MCPClient:
             if info is None: return None
             return {"tick_size": float(info.trade_tick_size), "tick_value": float(info.trade_tick_value),
                     "contract_size": float(info.trade_contract_size), "volume_min": float(info.volume_min),
-                    "volume_step": float(info.volume_step), "spread": float(tick.ask-tick.bid) if tick else 0.0}
+                    "volume_step": float(info.volume_step), "volume_max": float(getattr(info, "volume_max", 0)),
+                    "spread": float(tick.ask-tick.bid) if tick else 0.0}
         tool = self._find_tool(("get_symbol_spec", "symbol_spec", "symbol_info", "contract_spec", "symbol_details", "contract_details"))
         value = self.call_tool(tool, {"symbol": symbol})
         value = self._unwrap(value, ("spec", "symbol_info", "contract", "data", "result"))
@@ -234,7 +235,8 @@ class MT5MCPClient:
                    "tick_value": ("tick_value", "trade_tick_value", "tickValue"),
                    "contract_size": ("contract_size", "trade_contract_size", "contractSize"),
                    "volume_min": ("volume_min", "volumeMin"),
-                   "volume_step": ("volume_step", "volumeStep"), "spread": ("spread",)}
+                   "volume_step": ("volume_step", "volumeStep"),
+                   "volume_max": ("volume_max", "volumeMax"), "spread": ("spread",)}
         result = {}
         for key, candidates in aliases.items():
             raw = next((value[k] for k in candidates if k in value), 0)

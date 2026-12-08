@@ -1,0 +1,188 @@
+{
+  "captured_date": "2026-12-08",
+  "note": "Verified scheduler snapshot, not a replacement for supported cron APIs. Existing NYSE IDs preserved.",
+  "jobs": [
+    {
+      "id": "709488497ab5",
+      "name": "NYSE SMC scan 16:30 SAST",
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 16 * * 1-5",
+        "display": "30 16 * * 1-5"
+      },
+      "timezone": "Africa/Johannesburg",
+      "skills": [
+        "phantom-smc-coordinator"
+      ],
+      "catch_up": false
+    },
+    {
+      "id": "a28b2cd75aaf",
+      "name": "NYSE SMC scan 16:45 SAST",
+      "schedule": {
+        "kind": "cron",
+        "expr": "45 16 * * 1-5",
+        "display": "45 16 * * 1-5"
+      },
+      "timezone": "Africa/Johannesburg",
+      "skills": [
+        "phantom-smc-coordinator"
+      ],
+      "catch_up": false
+    },
+    {
+      "id": "67e0b4c5041a",
+      "name": "NYSE SMC scan 17:00 SAST",
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 17 * * 1-5",
+        "display": "0 17 * * 1-5"
+      },
+      "timezone": "Africa/Johannesburg",
+      "skills": [
+        "phantom-smc-coordinator"
+      ],
+      "catch_up": false
+    },
+    {
+      "id": "25465db181aa",
+      "name": "NYSE SMC scan 17:15 SAST",
+      "schedule": {
+        "kind": "cron",
+        "expr": "15 17 * * 1-5",
+        "display": "15 17 * * 1-5"
+      },
+      "timezone": "Africa/Johannesburg",
+      "skills": [
+        "phantom-smc-coordinator"
+      ],
+      "catch_up": false
+    },
+    {
+      "id": "28a88c2b82e1",
+      "name": "NYSE SMC scan 17:30 SAST",
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 17 * * 1-5",
+        "display": "30 17 * * 1-5"
+      },
+      "timezone": "Africa/Johannesburg",
+      "skills": [
+        "phantom-smc-coordinator"
+      ],
+      "catch_up": false
+    },
+    {
+      "id": "596a680bc3da",
+      "name": "NYSE SMC scan 17:45 SAST",
+      "schedule": {
+        "kind": "cron",
+        "expr": "45 17 * * 1-5",
+        "display": "45 17 * * 1-5"
+      },
+      "timezone": "Africa/Johannesburg",
+      "skills": [
+        "phantom-smc-coordinator"
+      ],
+      "catch_up": false
+    },
+    {
+      "id": "0f8715f8d8ae",
+      "name": "NYSE SMC scan 18:00 SAST",
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 18 * * 1-5",
+        "display": "0 18 * * 1-5"
+      },
+      "timezone": "Africa/Johannesburg",
+      "skills": [
+        "phantom-smc-coordinator"
+      ],
+      "catch_up": false
+    },
+    {
+      "id": "30332e559c87",
+      "name": "NYSE session wrap audit 18:05 SAST",
+      "schedule": {
+        "kind": "cron",
+        "expr": "5 18 * * 1-5",
+        "display": "5 18 * * 1-5"
+      },
+      "timezone": "Africa/Johannesburg",
+      "skills": [
+        "phantom-smc-coordinator"
+      ],
+      "catch_up": false
+    },
+    {
+      "id": "f4bc5985dbcd",
+      "name": "Scout London Kill Zone 09:45 SAST",
+      "schedule": {
+        "kind": "cron",
+        "expr": "45 9 * * 1-5",
+        "display": "45 9 * * 1-5"
+      },
+      "timezone": "Africa/Johannesburg",
+      "skills": [
+        "phantom-smc-coordinator"
+      ],
+      "catch_up": false
+    },
+    {
+      "id": "23558957fb93",
+      "name": "Scout London Kill Zone 10:00\u201311:45 SAST Every 15m",
+      "schedule": {
+        "kind": "cron",
+        "expr": "*/15 10-11 * * 1-5",
+        "display": "*/15 10-11 * * 1-5"
+      },
+      "timezone": "Africa/Johannesburg",
+      "skills": [
+        "phantom-smc-coordinator"
+      ],
+      "catch_up": false
+    },
+    {
+      "id": "3af2dca745a0",
+      "name": "Scout London 12:00 SAST Scan-Only Check",
+      "schedule": {
+        "kind": "cron",
+        "expr": "0 12 * * 1-5",
+        "display": "0 12 * * 1-5"
+      },
+      "timezone": "Africa/Johannesburg",
+      "skills": [
+        "phantom-smc-coordinator"
+      ],
+      "catch_up": false
+    },
+    {
+      "id": "6f19f1ce46cd",
+      "name": "Journal London Audit 12:05 SAST",
+      "schedule": {
+        "kind": "cron",
+        "expr": "5 12 * * 1-5",
+        "display": "5 12 * * 1-5"
+      },
+      "timezone": "Africa/Johannesburg",
+      "skills": [
+        "phantom-smc-coordinator"
+      ],
+      "catch_up": false
+    },
+    {
+      "id": "ad045b30f931",
+      "name": "Lab Nightly Quant & 7-Gate Calibration 20:30 SAST",
+      "schedule": {
+        "kind": "cron",
+        "expr": "30 20 * * 1-5",
+        "display": "30 20 * * 1-5"
+      },
+      "timezone": "Africa/Johannesburg",
+      "skills": [
+        "phantom-smc-coordinator"
+      ],
+      "catch_up": false
+    }
+  ]
+}

@@ -4,15 +4,18 @@ import csv
 import json
 import math
 import os
+import pickle
+import sqlite3
+from contextlib import contextmanager
 from .quant.model import SetupEdgeModel
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import RLock
 from typing import Callable, Mapping
 from zoneinfo import ZoneInfo
 
-from .quant.model import predict_setup_edge
-from .shield import AccountProfile, Shield, SAST, active_window, load_calendar
+from .quant.model import predict_setup_edge as _default_predict_setup_edge
+from .shield import AccountProfile, AccountRegistry, Shield, SAST, active_window, load_calendar
 from .strategy.lsdf_engine import Setup, pending_invalidated
 from .bridge.scan_provider import MT5ScanProvider
 from .bridge.mt5_bridge import MT5Bridge
@@ -21,25 +24,63 @@ LIVE_TRADING_ENABLED = os.getenv("LIVE_TRADING_ENABLED", "false").strip().lower(
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ACCOUNTS_FILE = Path(os.getenv("PHANTOM_ACCOUNTS_FILE", str(PROJECT_ROOT / "config" / "accounts.toml")))
 STATE_DIR = Path(os.getenv("FUND_STATE_DIR", str(PROJECT_ROOT / "fund_state")))
+MODEL_PATH = Path(os.getenv("PHANTOM_MODEL_PATH", str(STATE_DIR / "setup_edge.pkl")))
 LOCK = RLock()
+_loaded_model: SetupEdgeModel | None = None
+_loaded_model_mtime_ns: int | None = None
+
+
+def predict_setup_edge(features: Mapping) -> dict[str, float]:
+    """Load a nightly model atomically when its artifact changes; fail closed otherwise."""
+    global _loaded_model, _loaded_model_mtime_ns
+    with LOCK:
+        try:
+            artifact_mtime = MODEL_PATH.stat().st_mtime_ns
+        except OSError:
+            artifact_mtime = None
+        if artifact_mtime != _loaded_model_mtime_ns:
+            try:
+                _loaded_model = SetupEdgeModel.load(MODEL_PATH) if artifact_mtime is not None else None
+            except (OSError, ValueError, EOFError, ImportError, AttributeError, pickle.UnpicklingError):
+                _loaded_model = None
+            _loaded_model_mtime_ns = artifact_mtime
+        if _loaded_model is None:
+            return _default_predict_setup_edge(features)
+        return _loaded_model.predict_setup_edge(features)
 
 class FundService:
+    @staticmethod
+    def _signal_id(record: Mapping) -> str:
+        setup = record.get("setup")
+        base = getattr(setup, "signal_id", "")
+        stamp = record.get("setup_at")
+        # Array indices slide as fixed-length history advances; event identity must not.
+        return f"{setup.symbol}:{setup.timeframe}:{setup.side}:{stamp}" if stamp else base
+
     def __init__(self, *, data_provider: Callable | None = None, state_dir: str | Path = STATE_DIR,
-                 profile: AccountProfile | None = None, live_enabled: bool | None = None, mt5_bridge=None,
+                 profile: AccountProfile | None = None, account_registry: AccountRegistry | None = None,
+                 live_enabled: bool | None = None, mt5_bridge=None,
                  calendar_path: str | Path = PROJECT_ROOT / "config" / "calendar.toml", clock: Callable | None = None):
-        if profile is None and ACCOUNTS_FILE.exists():
-            profile = AccountProfile.from_toml(ACCOUNTS_FILE, os.getenv("FUND_ACCOUNT_ID", "default"))
+        accounts = account_registry or (AccountRegistry.from_toml(ACCOUNTS_FILE) if ACCOUNTS_FILE.exists() else None)
+        if profile is None and accounts is not None:
+            profile = accounts.profile(os.getenv("FUND_ACCOUNT_ID", "default"))
         self.profile = profile or AccountProfile(); self.shield = Shield(self.profile)
+        self.accounts = AccountRegistry({**(dict(accounts.profiles) if accounts else {}),
+                                         self.profile.account_id: self.profile})
         self.data_provider = data_provider or MT5ScanProvider(baseline_equity=self.profile.balance,
                                                               broker_suffix=os.getenv("MT5_SYMBOL_SUFFIX", ""),
-                                                              allowed_symbols=self.profile.allowed_symbols)
+                                                              allowed_symbols=self.accounts.all_allowed_symbols)
         self.state_dir = Path(state_dir); self.state_dir.mkdir(parents=True, exist_ok=True)
         self.live_enabled = LIVE_TRADING_ENABLED if live_enabled is None else live_enabled
         self.mt5_bridge, self.calendar_path = mt5_bridge, Path(calendar_path)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
-        self.signals: dict[str, dict] = {}; self.executed: set[str] = set()
+        self.signals: dict[str, dict] = {}; self.account_signals: dict[str, dict[str, dict]] = {}
+        self.executed: set[str] = set()
         self.traded_windows: set[tuple[str, str]] = set(); self.open_positions = 0
         self.trades_path = self.state_dir / "trades.csv"
+        self.receipts_path = self.state_dir / "directive_receipts.sqlite3"
+        with self._receipts() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS receipts (account_id TEXT NOT NULL, signal_id TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL, PRIMARY KEY(account_id, signal_id))")
         if self.trades_path.exists():
             with self.trades_path.open(newline="", encoding="utf-8") as f:
                 for trade in csv.DictReader(f):
@@ -49,6 +90,40 @@ class FundService:
                         if stamp:
                             self.traded_windows.add((stamp[:10], trade.get("window", "")))
                         self.open_positions = max(self.open_positions, 1)
+
+    @contextmanager
+    def _receipts(self):
+        db = sqlite3.connect(self.receipts_path, timeout=15)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def directive_receipt(self, account_id: str, signal_id: str):
+        with self._receipts() as db:
+            row = db.execute("SELECT * FROM receipts WHERE account_id=? AND signal_id=?", (account_id, signal_id)).fetchone()
+            return dict(row) if row else None
+
+    def claim_directive(self, account_id: str, signal_id: str, owner: str) -> bool:
+        # Reservations never expire/release automatically: an ambiguous send cannot retry.
+        with self._receipts() as db:
+            return db.execute("INSERT OR IGNORE INTO receipts VALUES (?, ?, ?, 'reserved', '')", (account_id, signal_id, owner)).rowcount == 1
+
+    def acknowledge_directive(self, account_id: str, signal_id: str, status: str, detail: str):
+        with self._receipts() as db:
+            row = db.execute("SELECT status FROM receipts WHERE account_id=? AND signal_id=?", (account_id, signal_id)).fetchone()
+            if row and row['status'] in ('filled', 'rejected') and row['status'] != status:
+                raise ValueError("directive already finalized")
+            if row and row['status'] == 'submitted' and status in ('received', 'reserved'):
+                raise ValueError("directive already submitted")
+            db.execute("INSERT INTO receipts VALUES (?, ?, 'receiver', ?, ?) ON CONFLICT(account_id,signal_id) DO UPDATE SET status=excluded.status, detail=excluded.detail", (account_id, signal_id, status, detail))
 
     def verify_live_setup(self) -> dict:
         """Fail closed unless local MT5 and the verified contest contract match config."""
@@ -65,7 +140,7 @@ class FundService:
             raise RuntimeError("MT5 account/terminal verification fields are unavailable")
         if (int(account.login) != self.profile.account_login or str(account.server) != self.profile.server or
                 int(account.trade_mode) != int(contest_mode) or str(account.currency) != self.profile.currency or
-                not math.isclose(float(account.balance), self.profile.balance, abs_tol=0.01) or
+                not math.isfinite(float(account.balance)) or float(account.balance) <= 0 or
                 int(account.leverage) != self.profile.leverage):
             raise RuntimeError("active MT5 account does not match the verified contest account profile")
         if not bool(getattr(account, "trade_allowed", False)) or not bool(getattr(terminal, "trade_allowed", False)):
@@ -95,35 +170,87 @@ class FundService:
                 "currency": str(account.currency), "leverage": int(account.leverage), "symbols": specs}
 
     def scan_active_windows(self, now: datetime | None = None) -> list[dict]:
-        now = now or datetime.now(timezone.utc)
+        return self.scan_for_account(self.profile.account_id, now)
+
+    def scan_for_account(self, account_id: str, now: datetime | None = None) -> list[dict]:
+        """Create directives using only the named account's Shield profile."""
+        profile = self.accounts.profile(account_id)
+        primary = account_id == self.profile.account_id
+        cache = self.signals if primary else self.account_signals.setdefault(account_id, {})
+        now = now or self.clock()
+        with LOCK:
+            return self._scan_profile(profile, now,
+                live_enabled=bool(self.live_enabled and profile.live_trading_enabled), cache=cache, primary=primary)
+
+    def scan_all_accounts(self, now: datetime | None = None) -> dict[str, list[dict]]:
+        """Evaluate one read-only market snapshot under each isolated account policy."""
+        now = now or self.clock()
+        with LOCK:
+            records = list(self.data_provider()) if active_window(now) else []
+            output = {}
+            for account_id, profile in self.accounts.profiles.items():
+                primary = account_id == self.profile.account_id
+                cache = self.signals if primary else self.account_signals.setdefault(account_id, {})
+                output[account_id] = self._scan_profile(profile, now,
+                    live_enabled=bool(self.live_enabled and profile.live_trading_enabled),
+                    cache=cache, primary=primary, records=records)
+            return output
+
+    def _scan_profile(self, profile: AccountProfile, now: datetime, *, live_enabled: bool,
+                      cache: dict[str, dict], primary: bool, records=None) -> list[dict]:
+        cache.clear()
         window = active_window(now)
-        if not window: return []
+        if not window or not profile.active: return []
+        shield = self.shield if profile.account_id == self.profile.account_id else Shield(profile)
         output = []
-        for record in self.data_provider():
+        for record in self.data_provider() if records is None else records:
             setup = record.get("setup")
-            if not isinstance(setup, Setup) or setup.score < 8.0: continue
-            if setup.symbol not in self.profile.allowed_symbols: continue
-            if self.live_enabled and record.get("account_login") != self.profile.account_login:
+            if (not isinstance(setup, Setup) or not isinstance(setup.score, (int, float)) or
+                not math.isfinite(setup.score) or not 8.0 <= setup.score <= 10.0): continue
+            if not profile.allows(setup.symbol): continue
+            if live_enabled and record.get("account_login") != profile.account_login:
                 continue
-            if self.live_enabled and (record.get("equity") is None or record.get("daily_pnl") is None):
+            if live_enabled and (record.get("equity") is None or record.get("daily_pnl") is None):
                 continue
             if pending_invalidated(setup, float(record.get("current_price", setup.entry)), session_ended=False): continue
             edge = predict_setup_edge(record.get("features", {}))
-            if edge["expected_r"] <= 0: continue
+            if (any(not isinstance(edge.get(key), (int, float)) or not math.isfinite(edge[key])
+                    for key in ("expected_r", "win_prob")) or
+                edge["expected_r"] <= 0 or not 0 <= edge["win_prob"] <= 1): continue
             spec = record.get("contract", {})
-            decision = self.shield.evaluate(now=now, entry=setup.entry, stop=setup.stop_loss, take_profit=setup.take_profit,
+            if live_enabled and (spec.get("spread") is None or spec.get("volume_max") is None):
+                continue
+            # Shared market data is portable; another account's risk state is not.
+            own_risk = (record.get("account_id") == profile.account_id or
+                        (profile.account_login is not None and record.get("account_login") == profile.account_login) or
+                        (primary and record.get("account_id") is None and record.get("account_login") is None))
+            daily_pnl = record.get("daily_pnl", 0) if own_risk else 0
+            equity = record.get("equity", profile.balance) if own_risk else profile.balance
+            peak_equity = record.get("peak_equity", profile.balance) if own_risk else profile.balance
+            positions = max(self.open_positions if primary and not live_enabled else 0,
+                            record.get("open_positions", 0) if own_risk else 0)
+            traded = int((now.astimezone(SAST).date().isoformat(), window) in self.traded_windows) if primary else 0
+            observed_trades = record.get("trades_this_window", 0) if own_risk else 0
+            decision = shield.evaluate(now=now, entry=setup.entry, stop=setup.stop_loss, take_profit=setup.take_profit,
                 tick_size=spec.get("tick_size", 0), tick_value=spec.get("tick_value", 0), volume_min=spec.get("volume_min", 0),
-                volume_step=spec.get("volume_step", 0), open_positions=max(self.open_positions, record.get("open_positions", 0)),
-                trades_this_window=max(record.get("trades_this_window", 0), int((now.date().isoformat(), window) in self.traded_windows)), daily_pnl=record.get("daily_pnl", 0),
-                equity=record.get("equity"), peak_equity=record.get("peak_equity"),
-                events=record.get("events", self._events()), active=True, live_enabled=self.live_enabled, side=setup.side)
+                volume_step=spec.get("volume_step", 0), open_positions=positions,
+                trades_this_window=max(observed_trades, traded), daily_pnl=daily_pnl,
+                equity=equity, peak_equity=peak_equity, events=record.get("events", self._events()),
+                active=True, live_enabled=live_enabled, side=setup.side, symbol=setup.symbol,
+                spread=spec.get("spread"), volume_max=spec.get("volume_max"))
             if not decision.allowed: continue
-            signal = {"signal_id": setup.signal_id, "symbol": setup.symbol, "broker_symbol": record.get("broker_symbol", setup.symbol),
+            signal = {"signal_id": self._signal_id(record), "symbol": setup.symbol, "broker_symbol": record.get("broker_symbol", setup.symbol),
                       "timeframe": setup.timeframe, "side": setup.side, "score": setup.score, "entry": setup.entry,
                       "stop_loss": setup.stop_loss, "take_profit": setup.take_profit, "lot_size": decision.lot_size,
                       "win_prob": edge["win_prob"], "expected_r": edge["expected_r"], "window": window,
-                      "created_at": now.isoformat(), "status": "approved", "contract": spec}
-            self.signals[signal["signal_id"]] = signal; output.append(signal.copy())
+                      "created_at": now.isoformat(), "expires_at": (now + timedelta(minutes=15)).isoformat(),
+                      "account_id": profile.account_id, "execution_enabled": live_enabled,
+                      "risk_fraction": profile.risk_fraction, "max_risk_per_trade": profile.max_risk_per_trade,
+                      "daily_loss_limit": profile.daily_loss_limit if profile.daily_loss_limit is not None else profile.balance * profile.daily_loss_fraction,
+                      "max_drawdown_loss": profile.max_drawdown_loss if profile.max_drawdown_loss is not None else profile.balance * profile.max_drawdown_fraction,
+                      "max_positions": profile.max_positions, "max_trades_per_window": profile.max_trades_per_window,
+                      "allowed_symbols": list(profile.allowed_symbols), "status": "approved", "contract": spec}
+            cache[signal["signal_id"]] = signal; output.append(signal.copy())
         return output
 
     def _events(self):
@@ -134,23 +261,41 @@ class FundService:
             if signal_id in self.executed: raise ValueError("duplicate_order_id")
             signal = self.signals.get(signal_id)
             if not signal: raise KeyError("unknown or expired signal")
-            if signal.get("symbol") not in self.profile.allowed_symbols:
+            if self.live_enabled:
+                if self.profile.live_trading_enabled is not True:
+                    raise PermissionError("account_live_disabled")
+                if signal.get("execution_enabled") is not True:
+                    raise PermissionError("signal_execution_disabled")
+            if signal.get("account_id", self.profile.account_id) != self.profile.account_id:
+                raise PermissionError("signal_account_mismatch")
+            try:
+                expiry = datetime.fromisoformat(signal.get("expires_at", ""))
+            except (TypeError, ValueError):
+                raise PermissionError("signal_expired") from None
+            if expiry.tzinfo is None or expiry <= self.clock():
+                raise PermissionError("signal_expired")
+            if not self.profile.allows(signal.get("symbol", "")):
                 raise PermissionError("symbol_not_allowed_for_account")
             now = self.clock()
             if active_window(now) != signal["window"]: raise PermissionError("session_window_closed")
-            if signal["score"] < 8: raise PermissionError("score_below_threshold")
-            record = next((r for r in self.data_provider() if getattr(r.get("setup"), "signal_id", None) == signal_id), None)
+            if not math.isfinite(signal["score"]) or not 8 <= signal["score"] <= 10:
+                raise PermissionError("score_below_threshold")
+            record = next((r for r in self.data_provider() if self._signal_id(r) == signal_id), None)
             if not record: raise PermissionError("signal_no_longer_present")
             if self.live_enabled and record.get("account_login") != self.profile.account_login:
                 raise PermissionError("active_account_does_not_match_contest_profile")
             setup = record["setup"]
             spec = record.get("contract", {})
+            if self.live_enabled and (record.get("equity") is None or record.get("daily_pnl") is None or
+                                      spec.get("spread") is None or spec.get("volume_max") is None):
+                raise PermissionError("live_risk_data_unavailable")
             decision = self.shield.evaluate(now=now, entry=signal["entry"], stop=signal["stop_loss"], take_profit=signal["take_profit"],
                 tick_size=spec.get("tick_size", 0), tick_value=spec.get("tick_value", 0), volume_min=spec.get("volume_min", 0),
-                volume_step=spec.get("volume_step", 0), open_positions=max(self.open_positions, record.get("open_positions", 0)),
+                volume_step=spec.get("volume_step", 0), open_positions=max(self.open_positions if not self.live_enabled else 0, record.get("open_positions", 0)),
                 trades_this_window=max(record.get("trades_this_window", 0), int((now.date().isoformat(), signal["window"]) in self.traded_windows)), daily_pnl=record.get("daily_pnl", 0),
                 equity=record.get("equity"), peak_equity=record.get("peak_equity"), events=record.get("events", self._events()), active=True,
-                side=signal["side"])
+                side=signal["side"], symbol=signal["symbol"], live_enabled=self.live_enabled,
+                spread=spec.get("spread"), volume_max=spec.get("volume_max"))
             if pending_invalidated(setup, float(record.get("current_price", setup.entry)), session_ended=False):
                 raise PermissionError("pending_setup_invalidated")
             if not decision.allowed: raise PermissionError(decision.reason)
@@ -161,6 +306,8 @@ class FundService:
             if live and (self.profile.account_login != 201145482 or self.profile.account_type != "contest" or
                          getattr(self.mt5_bridge, "expected_login", None) != 201145482):
                 raise PermissionError("live_account_not_locked_to_verified_headway_contest")
+            if not self.claim_directive(self.profile.account_id, signal_id, "mcp"):
+                raise ValueError("duplicate_order_id")
             fill = self.mt5_bridge.place_bracket(signal, signal["lot_size"]) if live else {"mode": "shadow", "fill_price": signal["entry"]}
             row = {**signal, "mode": "live" if live else "shadow", "fill": str(fill), "astro_rationale": astro_rationale,
                    "executed_at": now.isoformat(), "status": "submitted" if live else "shadow_filled"}
@@ -185,18 +332,29 @@ class FundService:
         open_positions = int(account.get("open_positions", self.open_positions))
         daily_pnl = float(account.get("daily_pnl", sum(float(r.get("pnl", 0) or 0) for r in todays)))
         equity, peak = account.get("equity"), account.get("peak_equity")
-        drawdown = max(0.0, self.profile.balance-float(equity)) if equity is not None else 0.0
+        drawdown_reference = float(peak) if peak is not None else self.profile.balance
+        drawdown = max(0.0, drawdown_reference-float(equity)) if equity is not None else 0.0
         daily_limit = self.profile.daily_loss_limit if self.profile.daily_loss_limit is not None else self.profile.balance*self.profile.daily_loss_fraction
         drawdown_limit = self.profile.max_drawdown_loss if self.profile.max_drawdown_loss is not None else self.profile.balance*self.profile.max_drawdown_fraction
         return {"account_id": self.profile.account_id, "open_positions": open_positions, "daily_pnl": daily_pnl,
                 "account_login_expected": self.profile.account_login,
-                "currency": self.profile.currency,
+                "account_login": account.get("account_login"), "currency": self.profile.currency,
+                "balance": account.get("balance"), "equity": equity,
+                "mt5_positions": account.get("mt5_positions", []),
+                "allowed_symbols": list(self.profile.allowed_symbols),
+                "account_active": self.profile.active, "account_mode": self.profile.mode,
+                "live_trading_enabled": self.live_enabled,
                 "daily_loss_limit": daily_limit,
                 "drawdown_limit": drawdown_limit,
                 "max_risk_per_trade": self.profile.max_risk_per_trade,
+                "shield_limits": {"max_risk_per_trade": self.profile.max_risk_per_trade,
+                                  "daily_loss_limit": daily_limit,
+                                  "max_drawdown_loss": drawdown_limit,
+                                  "max_positions": self.profile.max_positions,
+                                  "max_trades_per_window": self.profile.max_trades_per_window},
                 "daily_loss_remaining": max(0.0, daily_limit + daily_pnl),
                 "drawdown": drawdown, "kill_switch": drawdown >= drawdown_limit or daily_pnl <= -daily_limit,
-                "recent_trades": todays[-20:], "equity": equity, "account_login": account.get("account_login")}
+                "recent_trades": todays[-20:]}
 
     def log_session_review(self, notes: str) -> dict:
         path = self.state_dir / "learning.md"
@@ -227,14 +385,15 @@ mt5_bridge = MT5Bridge(enabled=LIVE_TRADING_ENABLED, terminal_path=os.getenv("MT
                        max_risk_per_trade=LIVE_PROFILE.max_risk_per_trade if LIVE_PROFILE else None)
 service = FundService(profile=LIVE_PROFILE, mt5_bridge=mt5_bridge)
 LIVE_VERIFICATION = service.verify_live_setup() if LIVE_TRADING_ENABLED else None
-if os.getenv("PHANTOM_MODEL_PATH"):
-    _loaded_model = SetupEdgeModel.load(os.environ["PHANTOM_MODEL_PATH"])
-    predict_setup_edge = _loaded_model.predict_setup_edge
 try:
     from fastmcp import FastMCP
     mcp = FastMCP("phantom-fund")
     @mcp.tool()
     def scan_active_windows() -> list[dict]: return service.scan_active_windows()
+    @mcp.tool()
+    def scan_account_windows(account_id: str) -> list[dict]: return service.scan_for_account(account_id)
+    @mcp.tool()
+    def scan_all_account_windows() -> dict[str, list[dict]]: return service.scan_all_accounts()
     @mcp.tool()
     def execute_approved_signal(signal_id: str, astro_rationale: str = "") -> dict: return service.execute_approved_signal(signal_id, astro_rationale)
     @mcp.tool()

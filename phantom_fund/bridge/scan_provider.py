@@ -1,5 +1,6 @@
 """Build approved scan candidates from terminal history, without submitting orders."""
 from __future__ import annotations
+import os
 from datetime import datetime, time, timezone
 from pathlib import Path
 from typing import Any
@@ -64,7 +65,7 @@ class MT5ScanProvider:
         for symbol, bars in bars_by_symbol.items():
             broker_symbol, pools = broker_names[symbol], pools_by_symbol[symbol]
             correlated = (("EURUSD", "GBPUSD"), ("NAS100", "SPX500", "US30"))
-            group = next(g for g in correlated if symbol in g)
+            group = next((g for g in correlated if symbol in g), ())
             related = {name: bars_by_symbol[name]["M5"] for name in group if name != symbol and name in bars_by_symbol}
             related_pools = {name: pools_by_symbol[name] for name in related}
             for tf in ("M5", "M15"):
@@ -77,7 +78,9 @@ class MT5ScanProvider:
                     if any(float(spec.get(key, 0) or 0) <= 0 for key in
                            ("tick_size", "tick_value", "contract_size", "volume_min", "volume_step")):
                         continue
-                    output.append({**portfolio, "setup": setup, "contract": spec, "broker_symbol": broker_symbol,
+                    output.append({**portfolio, "setup": setup,
+                                   "setup_at": bars[tf][setup.fvg_index].time.isoformat(),
+                                   "contract": spec, "broker_symbol": broker_symbol,
                                    "current_price": price,
                                    "features": {"score": setup.score, "atr": setup.atr, "fvg_width": setup.fvg_high-setup.fvg_low,
                                                 "displacement": setup.atr, "side_long": float(setup.side == "long")}})
@@ -119,7 +122,7 @@ class MT5ScanProvider:
                         window_trades += 1
         else:
             pnl = float(account.get("daily_pnl", 0) or 0)
-        peak_path = Path("fund_state") / f"peak_equity_{login}.txt"
+        peak_path = Path(os.getenv("FUND_STATE_DIR", str(Path(__file__).resolve().parents[2] / "fund_state"))) / f"peak_equity_{login}.txt"
         try: peak = max(equity, self.baseline_equity, float(peak_path.read_text(encoding="utf-8")))
         except (OSError, ValueError): peak = max(equity, self.baseline_equity)
         peak_path.parent.mkdir(parents=True, exist_ok=True); peak_path.write_text(str(peak), encoding="utf-8")
