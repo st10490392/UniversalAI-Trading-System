@@ -425,7 +425,7 @@ def test_lab_replays_exported_bars_into_real_simulation_labels_without_approval(
                     writer = csv.DictWriter(stream, fieldnames=['time', 'open', 'high', 'low', 'close'])
                     writer.writeheader()
                     for b in source:
-                        writer.writerow({'time': b.time.timestamp(), 'open': b.open, 'high': b.high, 'low': b.low, 'close': b.close})
+                        writer.writerow({'time': b.time.isoformat(), 'open': b.open, 'high': b.high, 'low': b.low, 'close': b.close})
                 paths[tf] = path
             path = root / f'{symbol}_contract.csv'
             path.write_text('spread,tick_size\n.1,.01\n')

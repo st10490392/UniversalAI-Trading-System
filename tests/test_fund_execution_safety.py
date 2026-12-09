@@ -18,7 +18,8 @@ def live_service(tmp_path, monkeypatch):
     row = {'setup': setup, 'contract': {'tick_size': .00001, 'tick_value': 1.,
            'volume_min': .01, 'volume_step': .01, 'volume_max': .02, 'spread': .00001},
            'account_login': 201145482, 'equity': 60.31, 'peak_equity': 60.31,
-           'daily_pnl': 0., 'open_positions': 0, 'events': [], 'current_price': 1.1}
+           'daily_pnl': 0., 'daily_pnl_source': 'mt5_history_deals', 'risk_data_complete': True,
+           'open_positions': 0, 'events': [], 'current_price': 1.1}
     monkeypatch.setattr(mcp_server, 'predict_setup_edge', lambda _: {'win_prob': .7, 'expected_r': .4})
     service = FundService(profile=profile, data_provider=lambda: [row], state_dir=tmp_path,
                           live_enabled=True, clock=lambda: NOW)
@@ -33,6 +34,13 @@ def test_live_scan_wires_spread_and_broker_volume_cap(tmp_path, monkeypatch):
     row['contract']['spread'] = .0002
     assert service.scan_active_windows() == []
     del row['contract']['spread']
+    assert service.scan_active_windows() == []
+
+
+def test_live_scan_rejects_fallback_daily_pnl_source(tmp_path, monkeypatch):
+    service, row = live_service(tmp_path, monkeypatch)
+    row['daily_pnl_source'] = 'account_summary'
+    row['risk_data_complete'] = True
     assert service.scan_active_windows() == []
 
 
@@ -56,6 +64,18 @@ def test_live_execution_rechecks_fresh_risk_before_bridge(tmp_path, monkeypatch,
     assert not (tmp_path / 'trades.csv').exists()
 
 
+@pytest.mark.parametrize('field', ['created_at', 'expires_at'])
+def test_mcp_execution_rejects_noncanonical_aware_signal_timestamp(tmp_path, monkeypatch, field):
+    service, _ = live_service(tmp_path, monkeypatch)
+    signal = service.scan_active_windows()[0]
+    service.signals[signal['signal_id']][field] = '20261208T081000+0000'
+
+    with pytest.raises(PermissionError, match='signal_expired'):
+        service.execute_approved_signal(signal['signal_id'])
+
+    assert not (tmp_path / 'trades.csv').exists()
+
+
 def test_gold_scan_without_correlated_group_does_not_abort_other_accounts(monkeypatch):
     from phantom_fund.bridge import scan_provider
     exporter = SimpleNamespace(_mt5=object(), bars=lambda *args: [
@@ -67,15 +87,24 @@ def test_gold_scan_without_correlated_group_does_not_abort_other_accounts(monkey
     assert provider() == []
 
 
+@pytest.mark.parametrize('bad_stamp', ['20261208', '2026-12-08T08:00:00', '1733644800'])
+def test_bar_parser_rejects_digit_only_and_naive_timestamp_strings(bad_stamp):
+    from phantom_fund.bridge.scan_provider import MT5ScanProvider
+
+    row = {'time': bad_stamp, 'open': 1.0, 'high': 1.1, 'low': .9, 'close': 1.0}
+    assert MT5ScanProvider._candles([row, row]) == []
+
+
 def test_peak_equity_state_respects_isolated_state_directory(tmp_path, monkeypatch):
     from phantom_fund.bridge.scan_provider import MT5ScanProvider
     monkeypatch.chdir(tmp_path)
     isolated = tmp_path / 'isolated-state'
     monkeypatch.setenv('FUND_STATE_DIR', str(isolated))
     exporter = SimpleNamespace(_mt5=None, _mcp_connected=True, account_status=lambda: {
-        'risk_data_complete': True, 'equity': 5000., 'balance': 5000.,
-        'account_login': 123, 'open_positions': 0, 'mt5_positions': [], 'daily_pnl': 0.})
-    assert MT5ScanProvider(exporter=exporter).portfolio_status()['equity'] == 5000.
+        'risk_data_complete': True, 'account_data_complete': True, 'positions_data_complete': True,
+        'equity': 5000., 'balance': 5000., 'account_login': 123, 'open_positions': 0,
+        'mt5_positions': [], 'daily_pnl': 0.}, history_deals=lambda start, end: [])
+    assert MT5ScanProvider(exporter=exporter, broker_timezone='UTC').portfolio_status()['equity'] == 5000.
     assert (isolated / 'peak_equity_123.txt').exists()
     assert not (tmp_path / 'fund_state').exists()
 
@@ -100,7 +129,7 @@ def bracket_bridge():
     bridge.clock = lambda: NOW
     signal = {'symbol': 'EURUSD', 'broker_symbol': 'EURUSD', 'side': 'long', 'entry': 1.1,
               'stop_loss': 1.099, 'take_profit': 1.102, 'window': 'london',
-              'expires_at': (NOW+timedelta(minutes=10)).isoformat()}
+              'created_at': NOW.isoformat(), 'expires_at': (NOW+timedelta(minutes=10)).isoformat()}
     return bridge, fake, quote, signal, sent, checked
 
 
@@ -118,6 +147,8 @@ def test_bridge_checks_fresh_quote_and_sends_expiring_pending_order():
     ('expired', 'signal_expired'),
     ('check', 'order_check_failed'),
     ('positions_unknown', 'position_state_unavailable'),
+    ('noncanonical_timestamp', 'signal_expired'),
+    ('noncanonical_created_at', 'signal_expired'),
 ])
 def test_bridge_rejects_unsafe_order_before_send(failure, reason):
     bridge, fake, quote, signal, sent, checked = bracket_bridge()
@@ -127,6 +158,10 @@ def test_bridge_rejects_unsafe_order_before_send(failure, reason):
         quote.time_msc -= 60000
     elif failure == 'expired':
         signal['expires_at'] = (NOW-timedelta(seconds=1)).isoformat()
+    elif failure == 'noncanonical_timestamp':
+        signal['expires_at'] = '20261208T081000+0000'
+    elif failure == 'noncanonical_created_at':
+        signal['created_at'] = '20261208T080000+0000'
     elif failure == 'check':
         fake.order_check = lambda _: SimpleNamespace(retcode=10013)
     else:
@@ -134,6 +169,29 @@ def test_bridge_rejects_unsafe_order_before_send(failure, reason):
     with pytest.raises(PermissionError, match=reason):
         bridge.place_bracket(signal, .02)
     assert not sent
+
+
+def test_demo_mt5_bridge_requires_exact_demo_mode_and_server():
+    from phantom_fund.bridge.mt5_bridge import MT5Bridge
+    from phantom_fund.shield import AccountProfile
+    from pathlib import Path
+
+    account = SimpleNamespace(login=77, server='Deriv-Demo', trade_mode=0)
+    mt5 = SimpleNamespace(ACCOUNT_TRADE_MODE_DEMO=0, account_info=lambda: account)
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / 'config/accounts.toml', 'deriv_synthetic_demo')
+    bridge = MT5Bridge.for_profile(profile, enabled=True)
+
+    assert bridge._account_matches(mt5)
+    with pytest.raises(PermissionError, match='account_live_disabled'):
+        bridge.place_bracket({}, .01)
+    account.trade_mode = 1
+    assert not bridge._account_matches(mt5)
+    account.trade_mode = 0
+    account.server = 'Deriv-Real'
+    assert not bridge._account_matches(mt5)
+    account.server = 'Deriv-Demo'
+    unpinned = MT5Bridge(enabled=True, expected_account_type='demo')
+    assert not unpinned._account_matches(mt5)
 
 
 @pytest.mark.parametrize('score,edge', [

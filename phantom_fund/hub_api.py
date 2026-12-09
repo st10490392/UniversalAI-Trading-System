@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 from .mcp_server import mcp, service
 from .shield import AccountProfile, AccountRegistry, canonical_symbol
+from .time_utils import parse_aware_iso8601
 
 _mcp_http = mcp.http_app(path="/", stateless_http=True, json_response=True) if mcp is not None else None
 
@@ -90,10 +91,8 @@ def _profile(account: str) -> AccountProfile:
 
 def _expiry(raw: str | None) -> datetime | None:
     try:
-        result = datetime.fromisoformat(raw or "")
+        result = parse_aware_iso8601(raw)
     except (TypeError, ValueError):
-        return None
-    if result.tzinfo is None or result.utcoffset() is None:
         return None
     return result.astimezone(timezone.utc)
 
@@ -159,7 +158,7 @@ def directives(authorization: str | None = Header(default=None), signal_id: str 
             "window": signal["window"], "expires_at": expires_at.isoformat(), "currency": profile.currency,
             "risk_fraction": profile.risk_fraction,
             "baseline_equity": profile.balance,
-            "account_server": profile.server,
+            "account_server": profile.expected_server or profile.server,
             "max_risk_per_trade": profile.max_risk_per_trade,
             "daily_loss_limit": profile.daily_loss_limit if profile.daily_loss_limit is not None else profile.balance * profile.daily_loss_fraction,
             "max_drawdown_loss": profile.max_drawdown_loss if profile.max_drawdown_loss is not None else profile.balance * profile.max_drawdown_fraction,

@@ -1,0 +1,43 @@
+registry_version = 1
+
+[strategies.phantom_smc_orb_v1]
+version = 1
+status = "active"
+engine = "lsdf_smc_orb"
+asset_classes = ["forex", "indices", "gold"]
+symbols = ["EURUSD", "GBPUSD", "XAUUSD", "NAS100", "US30", "SPX500"]
+timeframes = ["M5", "M15"]
+session_timezone = "Africa/Johannesburg"
+kill_zones = ["09:45-12:00", "16:30-18:00"]
+execution_score_min = 8.0
+
+[strategies.asian_mean_reversion_v1]
+version = 1
+status = "research"
+engine = "asian_range_extremes"
+asset_classes = ["forex"]
+symbols = ["EURUSD", "GBPUSD"]
+timeframe = "M15"
+range_timezone = "Asia/Singapore"
+range_window = "00:00-06:00"
+entry_rule = "fade_confirmed_range_extremes"
+execution_mode = "shadow"
+execution_enabled = false
+seven_gate_required_before_promotion = true
+
+[strategies.deriv_synthetic_scalper_v1]
+version = 1
+status = "research"
+engine = "deriv_synthetic_scalper"
+asset_classes = ["deriv_synthetic"]
+symbols = ["Volatility 10 Index", "Volatility 25 Index", "Volatility 50 Index", "Volatility 75 Index", "Volatility 100 Index", "Step Index"]
+timeframes = ["M1", "M5"]
+market_hours = "24/7"
+execution_mode = "demo_shadow"
+execution_enabled = false
+lot_sizing = "equity_risk_from_symbol_trade_tick_value_and_volume_min"
+lot_sizing_tick_value_field = "SYMBOL_TRADE_TICK_VALUE"
+lot_sizing_minimum_volume_field = "SYMBOL_VOLUME_MIN"
+lot_sizing_rounding = "floor_to_volume_step; reject_if_below_minimum"
+seven_gate_required_before_promotion = true
+seven_gate_validated = false

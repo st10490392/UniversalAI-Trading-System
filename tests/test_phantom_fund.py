@@ -1,5 +1,7 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -52,7 +54,7 @@ def test_configured_news_blackout_includes_cpi_and_fomc():
 def test_shield_blocks_news_loss_and_position_stacking():
     shield = Shield(AccountProfile())
     now = datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc)
-    kwargs = dict(now=now, entry=100, stop=99, take_profit=102, tick_size=.01, tick_value=1,
+    kwargs: dict[str, Any] = dict(now=now, entry=100, stop=99, take_profit=102, tick_size=.01, tick_value=1,
                   volume_min=.01, volume_step=.01, active=True)
     assert shield.evaluate(**kwargs).allowed
     assert shield.evaluate(**kwargs, open_positions=1).reason == "position_limit"
@@ -61,25 +63,44 @@ def test_shield_blocks_news_loss_and_position_stacking():
     assert shield.evaluate(**kwargs, events=[event]).reason == "high_impact_news_blackout"
 
 
+def test_live_shield_fails_closed_when_broker_day_pnl_is_unavailable():
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
+    decision = Shield(profile).evaluate(now=datetime(2026, 12, 8, 8, 0, tzinfo=timezone.utc),
+        entry=1.1, stop=1.099, take_profit=1.102, tick_size=.00001, tick_value=1,
+        volume_min=.01, volume_step=.01, equity=60.31, active=True,
+        live_enabled=True, daily_pnl=None)
+    assert decision.reason == "daily_pnl_unavailable"
+
+
+def test_live_shield_rejects_fallback_pnl_source():
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
+    decision = Shield(profile).evaluate(now=datetime(2026, 12, 8, 8, 0, tzinfo=timezone.utc),
+        entry=1.1, stop=1.099, take_profit=1.102, tick_size=.00001, tick_value=1,
+        volume_min=.01, volume_step=.01, equity=60.31, active=True, live_enabled=True,
+        daily_pnl=0.0, pnl_source="account_summary", pnl_complete=False)
+    assert decision.reason == "daily_pnl_unavailable"
+
+
 def test_headway_contest_profile_enforces_cash_caps_and_forex_allowlist(tmp_path):
     profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
     assert profile.account_login == 201145482 and profile.currency == "USD"
     assert profile.allowed_symbols == ("EURUSD", "GBPUSD")
     shield = Shield(profile)
     now = datetime(2026, 12, 8, 8, 0, tzinfo=timezone.utc)
-    kwargs = dict(now=now, entry=1.1, stop=1.099, take_profit=1.102, tick_size=.00001,
-                  tick_value=1.0, volume_min=.01, volume_step=.01, active=True, live_enabled=True)
-    decision = shield.evaluate(**kwargs)
+    kwargs: dict[str, Any] = dict(now=now, entry=1.1, stop=1.099, take_profit=1.102, tick_size=.00001,
+                  tick_value=1.0, volume_min=.01, volume_step=.01, active=True, live_enabled=True,
+                  pnl_source="mt5_history_deals", pnl_complete=True)
+    decision = shield.evaluate(**kwargs, equity=60.31)
     assert decision.allowed and decision.lot_size == pytest.approx(.05)
     from decimal import Decimal
     risk = abs(Decimal(str(kwargs["entry"]))-Decimal(str(kwargs["stop"]))) / Decimal(str(kwargs["tick_size"]))
     assert Decimal(str(decision.lot_size)) * risk * Decimal(str(kwargs["tick_value"])) <= Decimal("5.00")
     too_wide = {**kwargs, "stop": 1.09499, "take_profit": 1.11002}
-    assert shield.evaluate(**too_wide).reason == "minimum_volume_exceeds_risk_budget"
+    assert shield.evaluate(**too_wide, equity=60.31).reason == "minimum_volume_exceeds_risk_budget"
     assert shield.evaluate(**kwargs, daily_pnl=-30.0).reason == "daily_loss_limit"
     assert shield.evaluate(**kwargs, equity=15.31).reason == "drawdown_kill_switch"
     event = NewsEvent("UK red-folder", now + timedelta(minutes=10), currency="GBP")
-    assert shield.evaluate(**kwargs, events=[event]).reason == "high_impact_news_blackout"
+    assert shield.evaluate(**kwargs, equity=60.31, events=[event]).reason == "high_impact_news_blackout"
 
 
 def test_named_account_registry_loads_isolated_live_and_shadow_profiles():
@@ -96,6 +117,7 @@ def test_named_account_registry_loads_isolated_live_and_shadow_profiles():
     assert headway.daily_loss_limit == pytest.approx(30.0)
     assert headway.max_drawdown_loss == pytest.approx(45.0)
     assert headway.live_trading_enabled is True
+    assert headway.broker_timezone == "Etc/GMT-2"
     assert funded.balance == pytest.approx(5000.0)
     assert funded.risk_fraction == pytest.approx(0.0025)
     assert funded.max_risk_per_trade == pytest.approx(12.5)
@@ -103,6 +125,10 @@ def test_named_account_registry_loads_isolated_live_and_shadow_profiles():
     assert funded.max_drawdown_loss == pytest.approx(250.0)
     assert funded.allowed_symbols == ("EURUSD", "GBPUSD", "XAUUSD", "NASDAQ-100", "DJ30", "US500")
     assert funded.live_trading_enabled is False
+    deriv = registry.profile("deriv_synthetic_demo")
+    assert deriv.expected_server == "Deriv-Demo"
+    assert deriv.account_type == "demo" and deriv.mode == "shadow"
+    assert deriv.live_trading_enabled is False
     assert registry.shield("headway_contest") is not registry.shield("funded_5k")
 
 
@@ -236,6 +262,247 @@ def test_portfolio_status_includes_live_account_symbols_and_shield_limits(tmp_pa
                                        "max_trades_per_window": 1}
 
 
+def test_portfolio_status_fallback_pnl_source_is_incomplete(tmp_path):
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
+    class Provider:
+        def portfolio_status(self):
+            return {"account_login": 201145482, "balance": 60.31, "equity": 60.31,
+                    "daily_pnl": -2.0, "daily_realized_pnl": -2.0,
+                    "daily_pnl_source": "account_summary", "risk_data_complete": True,
+                    "broker_day_start": "2026-12-08T00:00:00Z",
+                    "broker_day_end": "2026-12-08T08:00:00Z",
+                    "open_positions": 0, "mt5_positions": []}
+    service = FundService(data_provider=cast(Any, Provider()), state_dir=tmp_path, profile=profile,
+                          live_enabled=True, clock=lambda: datetime(2026, 12, 8, 8, tzinfo=timezone.utc))
+
+    status = service.get_portfolio_status()
+
+    assert status["pnl_complete"] is False
+    assert status["risk_data_complete"] is False
+    assert status["kill_switch"] is True
+
+
+def test_broker_deals_reconcile_trades_csv_without_missing_manual_losses(tmp_path):
+    from phantom_fund.shield import SAST
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
+    class Provider:
+        def portfolio_status(self):
+            now = datetime.now(SAST)
+            day_start = datetime.combine(now.date(), datetime.min.time(), SAST).astimezone(timezone.utc)
+            return {"account_login": 201145482, "balance": 41.31, "equity": 41.31,
+                    "daily_pnl": -19.0, "daily_realized_pnl": -19.0,
+                    "daily_pnl_source": "mt5_history_deals", "risk_data_complete": True,
+                    "broker_day_start": day_start.isoformat(), "broker_day_end": now.astimezone(timezone.utc).isoformat(),
+                    "open_positions": 0, "mt5_positions": []}
+    service = FundService(data_provider=cast(Any, Provider()), state_dir=tmp_path, profile=profile, live_enabled=True)
+    service.trades_path.write_text(
+        f"signal_id,closed_at,pnl\ntracked,{datetime.now(SAST).isoformat()},-5.0\n", encoding="utf-8")
+
+    status = service.get_portfolio_status()
+
+    assert status["daily_pnl"] == -19.0
+    assert status["daily_loss_remaining"] == pytest.approx(11.0)
+    assert status["trades_csv_realized_pnl"] == pytest.approx(-5.0)
+    assert status["broker_only_realized_pnl"] == pytest.approx(-14.0)
+
+
+def test_csv_only_realized_loss_conservatively_reduces_daily_headroom(tmp_path):
+    from phantom_fund.shield import SAST
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
+    class Provider:
+        def portfolio_status(self):
+            now = datetime.now(SAST)
+            day_start = datetime.combine(now.date(), datetime.min.time(), SAST).astimezone(timezone.utc)
+            return {"account_login": 201145482, "balance": 60.31, "equity": 60.31,
+                    "daily_pnl": 0.0, "daily_realized_pnl": 0.0,
+                    "daily_pnl_source": "mt5_history_deals", "risk_data_complete": True,
+                    "broker_day_start": day_start.isoformat(), "broker_day_end": now.astimezone(timezone.utc).isoformat(),
+                    "open_positions": 0, "mt5_positions": []}
+    service = FundService(data_provider=cast(Any, Provider()), state_dir=tmp_path, profile=profile, live_enabled=True)
+    now = datetime.now(SAST).isoformat()
+    service.trades_path.write_text(f"signal_id,closed_at,pnl\ntracked,{now},-20.0\n", encoding="utf-8")
+
+    status = service.get_portfolio_status()
+
+    assert status["daily_pnl"] == pytest.approx(-20.0)
+    assert status["daily_loss_remaining"] == pytest.approx(10.0)
+    assert status["csv_pnl_conservative_adjustment"] is True
+
+
+def test_csv_realized_loss_with_missing_timestamp_fails_closed(tmp_path):
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
+    class Provider:
+        def portfolio_status(self):
+            return {"account_login": 201145482, "balance": 60.31, "equity": 60.31,
+                    "daily_pnl": 0.0, "daily_realized_pnl": 0.0,
+                    "daily_pnl_source": "mt5_history_deals", "risk_data_complete": True,
+                    "broker_day_start": "2026-12-08T00:00:00+00:00",
+                    "broker_day_end": "2026-12-08T23:59:00+00:00",
+                    "open_positions": 0, "mt5_positions": []}
+    service = FundService(data_provider=cast(Any, Provider()), state_dir=tmp_path, profile=profile, live_enabled=True)
+    service.trades_path.write_text("signal_id,pnl\nuntimed,-20.0\n", encoding="utf-8")
+
+    status = service.get_portfolio_status()
+
+    assert status["daily_pnl"] is None
+    assert status["risk_data_complete"] is False
+    assert status["kill_switch"] is True
+
+
+def test_csv_realized_pnl_entry_time_is_not_a_close_time(tmp_path):
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
+    class Provider:
+        def portfolio_status(self):
+            return {"account_login": 201145482, "balance": 60.31, "equity": 60.31,
+                    "daily_pnl": 0.0, "daily_realized_pnl": 0.0,
+                    "daily_pnl_source": "mt5_history_deals", "risk_data_complete": True,
+                    "broker_day_start": "2026-12-08T00:00:00+00:00",
+                    "broker_day_end": "2026-12-08T23:59:00+00:00",
+                    "open_positions": 0, "mt5_positions": []}
+    service = FundService(data_provider=cast(Any, Provider()), state_dir=tmp_path, profile=profile, live_enabled=True)
+    service.trades_path.write_text(
+        "signal_id,executed_at,pnl\nentry-only,2026-12-08T12:00:00+00:00,-20.0\n", encoding="utf-8")
+
+    status = service.get_portfolio_status()
+
+    assert status["daily_pnl"] is None
+    assert status["risk_data_complete"] is False
+
+
+def test_csv_naive_close_time_fails_closed(tmp_path):
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
+    class Provider:
+        def portfolio_status(self):
+            return {"account_login": 201145482, "balance": 60.31, "equity": 60.31,
+                    "daily_pnl": 0.0, "daily_realized_pnl": 0.0,
+                    "daily_pnl_source": "mt5_history_deals", "risk_data_complete": True,
+                    "broker_day_start": "2026-12-08T00:00:00+00:00",
+                    "broker_day_end": "2026-12-08T23:59:00+00:00",
+                    "open_positions": 0, "mt5_positions": []}
+    service = FundService(data_provider=cast(Any, Provider()), state_dir=tmp_path, profile=profile, live_enabled=True)
+    service.trades_path.write_text("signal_id,closed_at,pnl\nnaive,2026-12-08T12:00:00,-20.0\n", encoding="utf-8")
+
+    status = service.get_portfolio_status()
+
+    assert status["daily_pnl"] is None
+    assert status["risk_data_complete"] is False
+
+
+def test_csv_loss_is_compared_to_realized_pnl_before_floating_pnl(tmp_path):
+    from phantom_fund.shield import SAST
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
+    class Provider:
+        def portfolio_status(self):
+            now = datetime.now(SAST)
+            day_start = datetime.combine(now.date(), datetime.min.time(), SAST).astimezone(timezone.utc)
+            return {"account_login": 201145482, "balance": 100.0, "equity": 130.0,
+                    "daily_pnl": 30.0, "daily_realized_pnl": 0.0,
+                    "daily_pnl_source": "mt5_history_deals", "risk_data_complete": True,
+                    "broker_day_start": day_start.isoformat(),
+                    "broker_day_end": now.astimezone(timezone.utc).isoformat(),
+                    "open_positions": 0, "mt5_positions": []}
+    service = FundService(data_provider=cast(Any, Provider()), state_dir=tmp_path, profile=profile, live_enabled=True)
+    closed_at = datetime.now(SAST).isoformat()
+    service.trades_path.write_text(f"signal_id,closed_at,pnl\nloss,{closed_at},-20.0\n", encoding="utf-8")
+
+    status = service.get_portfolio_status()
+
+    assert status["broker_daily_pnl"] == pytest.approx(30.0)
+    assert status["floating_pnl"] == pytest.approx(30.0)
+    assert status["effective_realized_pnl"] == pytest.approx(-20.0)
+    assert status["daily_pnl"] == pytest.approx(10.0)
+
+
+def test_mismatched_account_identity_fails_closed_and_masks_account_values(tmp_path):
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
+    class Provider:
+        def portfolio_status(self):
+            return {"account_login": 999999999, "balance": 100.0, "equity": 90.0,
+                    "daily_pnl": -10.0, "daily_realized_pnl": -10.0,
+                    "daily_pnl_source": "mt5_history_deals", "risk_data_complete": True,
+                    "open_positions": 1, "mt5_positions": [{"ticket": 1}]}
+    service = FundService(data_provider=cast(Any, Provider()), state_dir=tmp_path, profile=profile, live_enabled=True)
+
+    status = service.get_portfolio_status()
+
+    assert status["account_identity_match"] is False
+    assert status["risk_data_complete"] is False
+    assert status["kill_switch"] is True
+    assert status["daily_pnl"] is None
+    assert status["equity"] is None and status["balance"] is None
+    assert status["open_positions"] is None and status["mt5_positions"] == []
+
+
+def test_reversed_broker_day_window_fails_closed_for_csv_pnl(tmp_path):
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
+    class Provider:
+        def portfolio_status(self):
+            return {"account_login": 201145482, "balance": 60.31, "equity": 60.31,
+                    "daily_pnl": 0.0, "daily_realized_pnl": 0.0,
+                    "daily_pnl_source": "mt5_history_deals", "risk_data_complete": True,
+                    "broker_day_start": "2026-12-08T23:59:00+00:00",
+                    "broker_day_end": "2026-12-08T00:00:00+00:00",
+                    "open_positions": 0, "mt5_positions": []}
+    service = FundService(data_provider=cast(Any, Provider()), state_dir=tmp_path, profile=profile, live_enabled=True)
+    service.trades_path.write_text(
+        "signal_id,closed_at,pnl\nreversed,2026-12-08T12:00:00+00:00,-20.0\n", encoding="utf-8")
+
+    status = service.get_portfolio_status()
+
+    assert status["trades_csv_timestamp_invalid"] is True
+    assert status["daily_pnl"] is None
+    assert status["risk_data_complete"] is False
+
+
+def test_invalid_broker_timezone_fails_closed(tmp_path):
+    profile = AccountProfile.from_toml(Path(__file__).parents[1] / "config" / "accounts.toml", "headway_contest")
+    profile = replace(profile, broker_timezone="Invalid/Unknown_Zone")
+    class Provider:
+        def portfolio_status(self):
+            return {"account_login": 201145482, "balance": 60.31, "equity": 60.31,
+                    "daily_pnl": 0.0, "daily_realized_pnl": 0.0,
+                    "daily_pnl_source": "mt5_history_deals", "risk_data_complete": True,
+                    "open_positions": 0, "mt5_positions": []}
+    service = FundService(data_provider=cast(Any, Provider()), state_dir=tmp_path, profile=profile, live_enabled=True)
+
+    status = service.get_portfolio_status()
+
+    assert status["broker_day_window_invalid"] is True
+    assert status["daily_pnl"] is None
+    assert status["risk_data_complete"] is False
+
+
+def test_strategy_sleeves_are_versioned_and_synthetic_account_stays_shadow():
+    import tomllib
+    from phantom_fund.shield import AccountRegistry, lot_size_for_risk
+    root = Path(__file__).parents[1]
+    strategies = tomllib.loads((root / "config" / "strategies.toml").read_text(encoding="utf-8"))["strategies"]
+    accounts = AccountRegistry.from_toml(root / "config" / "accounts.toml")
+    assert {key: value["version"] for key, value in strategies.items()} == {
+        "phantom_smc_orb_v1": 1, "asian_mean_reversion_v1": 1, "deriv_synthetic_scalper_v1": 1}
+    deriv = strategies["deriv_synthetic_scalper_v1"]
+    assert deriv["market_hours"] == "24/7" and deriv["execution_mode"] == "demo_shadow"
+    assert deriv["seven_gate_validated"] is False
+    profile = accounts.profile("deriv_synthetic_demo")
+    assert profile.live_trading_enabled is False and profile.mode == "shadow"
+    assert profile.allows("Step Index") and profile.strategy_ids == ("deriv_synthetic_scalper_v1",)
+    assert lot_size_for_risk(100, .01, 100, 99, .01, .1, 1, 1, risk_budget=1) == 0
+
+
+def test_exporter_http_mode_does_not_initialize_local_mt5(monkeypatch):
+    from types import SimpleNamespace
+    initialized = []
+    fake_mt5 = SimpleNamespace(initialize=lambda **kwargs: initialized.append(True) or True)
+    mcp = SimpleNamespace(connect=lambda: True)
+    monkeypatch.setitem(__import__("sys").modules, "MetaTrader5", fake_mt5)
+    monkeypatch.setenv("MT5_DATA_MODE", "http")
+
+    exporter = MT5Exporter(mcp_client=mcp)
+    assert exporter.connect() is True
+    assert exporter._mt5 is None
+    assert initialized == []
+
+
 def test_exporter_offline_fallback(tmp_path):
 
     exporter = MT5Exporter(mock_data={"EURUSD:M5": [{"time": 1, "open": 1.0}],
@@ -352,7 +619,9 @@ def isolated_hub(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("field,value", [("score", float("nan")), ("score", float("inf")),
     ("score", "bad"), ("entry", 0), ("side", "wrong"), ("stop_loss", 1.2),
-    ("expires_at", "2026-12-08T14:00:00"), ("created_at", "bad"),
+    ("expires_at", "2026-12-08T14:00:00"), ("expires_at", "1733644800"),
+    ("created_at", "bad"),
+    ("created_at", "20261208T080000+0000"),
     ("broker_symbol", "US30"), ("account_id", "funded_5k"),
     ("receiver_status", "filled"), ("receiver_status", "rejected")])
 def test_hub_omits_unsafe_or_consumed_directives(isolated_hub, field, value):

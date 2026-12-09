@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 from zoneinfo import ZoneInfo
 import tomllib
 import math
@@ -28,6 +28,7 @@ class AccountProfile:
     currency: str = "USD"
     account_login: int | None = None
     server: str | None = None
+    expected_server: str | None = None
     account_type: str | None = None
     leverage: int | None = None
     risk_fraction: float = 0.0025
@@ -35,6 +36,8 @@ class AccountProfile:
     max_drawdown_fraction: float = 0.05
     max_risk_per_trade: float | None = None
     daily_loss_limit: float | None = None
+    broker_timezone: str | None = None
+    strategy_ids: tuple[str, ...] = ()
     max_drawdown_loss: float | None = None
     allowed_symbols: tuple[str, ...] = ("EURUSD", "GBPUSD", "XAUUSD", "NAS100", "US30", "SPX500")
     max_positions: int = 1
@@ -43,6 +46,12 @@ class AccountProfile:
     live_trading_enabled: bool = False
     mode: str = "shadow"
     max_spread_risk_fraction: float = 0.10
+
+    def __post_init__(self):
+        if self.account_id == "deriv_synthetic_demo" and (
+                self.expected_server != "Deriv-Demo" or self.account_type != "demo" or
+                self.mode != "shadow" or self.live_trading_enabled is not False):
+            raise ValueError("Deriv synthetic account must be pinned to Deriv-Demo in shadow mode")
 
     def allows(self, symbol: str) -> bool:
         permitted = {canonical_symbol(item) for item in self.allowed_symbols}
@@ -57,6 +66,9 @@ class AccountProfile:
         values = dict(values)
         if "allowed_symbols" in values:
             values["allowed_symbols"] = tuple(values["allowed_symbols"])
+        if "strategy_ids" in values:
+            values["strategy_ids"] = tuple(values["strategy_ids"])
+        values["broker_timezone"] = values.get("broker_timezone") or None
         return cls(account_id=account_id, **values)
 
 
@@ -194,9 +206,11 @@ class Shield:
     def __init__(self, profile: AccountProfile | None = None):
         self.profile = profile or AccountProfile()
 
+
     def evaluate(self, *, now: datetime, entry: float, stop: float, take_profit: float,
                  tick_size: float, tick_value: float, volume_min: float, volume_step: float,
-                 open_positions: int = 0, trades_this_window: int = 0, daily_pnl: float = 0.0,
+                 open_positions: int = 0, trades_this_window: int = 0, daily_pnl: Any = 0.0,
+                 pnl_source: str | None = None, pnl_complete: bool = False,
                  equity: float | None = None, peak_equity: float | None = None,
                  events: Iterable[NewsEvent] = (), active: bool = True, live_enabled: bool = False,
                  side: str | None = None, symbol: str | None = None,
@@ -204,6 +218,7 @@ class Shield:
         p = self.profile
         if now.tzinfo is None or now.utcoffset() is None:
             return RiskDecision(False, "timezone_aware_time_required")
+        pnl_complete = pnl_source == "mt5_history_deals" and pnl_complete is True
         positive = (entry, stop, take_profit, tick_size, tick_value, volume_min, volume_step,
                     p.balance, p.risk_fraction, p.daily_loss_fraction, p.max_drawdown_fraction,
                     p.max_spread_risk_fraction)
@@ -214,7 +229,8 @@ class Shield:
             any(value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool) or
                 not math.isfinite(value) or value <= 0) for value in optional_positive) or
             any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in counts) or
-            not isinstance(daily_pnl, (int, float)) or not math.isfinite(daily_pnl) or
+            (daily_pnl is not None and (not isinstance(daily_pnl, (int, float)) or
+                                        isinstance(daily_pnl, bool) or not math.isfinite(daily_pnl))) or
             p.risk_fraction > 1 or p.max_positions < 1 or p.max_trades_per_window < 1):
             return RiskDecision(False, "invalid_risk_inputs")
         if side not in (None, "long", "short"):
@@ -228,6 +244,10 @@ class Shield:
             return RiskDecision(False, "account_disabled")
         if live_enabled and not p.live_trading_enabled:
             return RiskDecision(False, "account_live_disabled")
+        if daily_pnl is None:
+            return RiskDecision(False, "daily_pnl_unavailable")
+        if live_enabled and not pnl_complete:
+            return RiskDecision(False, "daily_pnl_unavailable")
         if symbol is not None and not p.allows(symbol):
             return RiskDecision(False, "symbol_not_allowed")
         if not active:
@@ -245,6 +265,7 @@ class Shield:
         drawdown_remaining = drawdown_limit - max(0.0, drawdown_reference - current_equity)
         if drawdown_remaining <= 0:
             return RiskDecision(False, "drawdown_kill_switch")
+        if operator_remaining is not None and operator_remaining <= 0:
         if news_blocked(now, events):
             return RiskDecision(False, "high_impact_news_blackout")
         risk = abs(entry - stop)
@@ -256,6 +277,7 @@ class Shield:
         if side == "short" and not (take_profit < entry < stop):
             return RiskDecision(False, "invalid_short_bracket")
         risk_budget = min(daily_limit + daily_pnl, drawdown_remaining)
+        if operator_remaining is not None:
         if p.max_risk_per_trade is not None:
             risk_budget = min(risk_budget, p.max_risk_per_trade)
         lot = lot_size_for_risk(min(p.balance, current_equity), p.risk_fraction, entry, stop, tick_size, tick_value,

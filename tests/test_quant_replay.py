@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from phantom_fund.quant import replay
+from phantom_fund.quant.exporter import MT5Exporter
 from phantom_fund.strategy.lsdf_engine import Candle, Setup
 
 
@@ -74,7 +75,7 @@ def test_export_csv_replay_records_snapshot_cost_proxy(tmp_path):
             writer = csv.DictWriter(stream, fieldnames=['time', 'open', 'high', 'low', 'close'])
             writer.writeheader()
             for b in bars:
-                writer.writerow({'time': int(b.time.timestamp()), 'open': b.open, 'high': b.high, 'low': b.low, 'close': b.close})
+                writer.writerow({'time': b.time.isoformat(), 'open': b.open, 'high': b.high, 'low': b.low, 'close': b.close})
         contract = tmp_path / f'{symbol}_contract.csv'
         contract.write_text('spread,tick_size\n.1,.01\n')
         paths[symbol] = {'M5': path, 'contract': contract}
@@ -129,6 +130,34 @@ def test_export_rejects_invalid_peer_without_contaminating_valid_replay(tmp_path
     assert len(rows) == 1
     assert audit['symbols_loaded'] == ['EURUSD']
     assert audit['errors']
+
+
+def test_replay_rejects_numeric_timestamp_strings(tmp_path):
+    spec = tmp_path / 'contract.csv'
+    spec.write_text('spread\n.1\n')
+    bars = tmp_path / 'bars.csv'
+    bars.write_text('time,open,high,low,close\n1735689600,100,101,99,100\n')
+
+    rows, audit = replay.replay_exports({'EURUSD': {'M5': bars, 'contract': spec}}, min_score=0)
+
+    assert rows == []
+    assert audit['symbols_loaded'] == []
+    assert audit['errors']
+
+
+def test_exporter_writes_bar_times_as_aware_iso8601(tmp_path):
+    exporter = MT5Exporter(mock_data={"EURUSD:M5": [{"time": 1_733_644_800, "open": 1,
+        "high": 2, "low": .5, "close": 1.5}]})
+
+    path = exporter.export("EURUSD", tmp_path)["M5"]
+
+    assert "1970-01-21T" not in path.read_text(encoding="utf-8")
+    assert "2024-12-08T08:00:00+00:00" in path.read_text(encoding="utf-8")
+
+
+def test_candle_model_rejects_naive_timestamp():
+    with pytest.raises(ValueError, match="timezone-aware"):
+        Candle(datetime(2026, 12, 8, 8), 1, 2, .5, 1.5)
 
 
 def test_stale_peer_bars_do_not_supply_smt_evidence(monkeypatch):

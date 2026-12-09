@@ -1,8 +1,10 @@
 """MT5 export adapter with deterministic offline fixture fallback."""
 from __future__ import annotations
 import csv
+import os
 from pathlib import Path
 from typing import Any
+from ..time_utils import parse_timestamp
 
 TIMEFRAMES = ("M5", "M15", "H1", "H4", "D1")
 
@@ -15,14 +17,15 @@ class MT5Exporter:
         self._mcp_connected = False
 
     def connect(self) -> bool:
-        try:
-            import MetaTrader5 as mt5  # type: ignore
-            initialized = mt5.initialize(path=self.terminal_path) if self.terminal_path else mt5.initialize()
-            if initialized:
-                self._mt5 = mt5
-                return True
-        except (ImportError, OSError, RuntimeError):
-            pass
+        if os.getenv("MT5_DATA_MODE", "auto").strip().lower() != "http":
+            try:
+                import MetaTrader5 as mt5  # type: ignore
+                initialized = mt5.initialize(path=self.terminal_path) if self.terminal_path else mt5.initialize()
+                if initialized:
+                    self._mt5 = mt5
+                    return True
+            except (ImportError, OSError, RuntimeError):
+                pass
         if self.mcp_client is not None:
             try:
                 self._mcp_connected = bool(self.mcp_client.connect())
@@ -81,6 +84,16 @@ class MT5Exporter:
             return self.mcp_client.account_status()
         return {}
 
+    def history_deals(self, start, end):
+        """Return broker deals for the supplied broker-day interval, or None on unavailable data."""
+        if self._mt5 is not None:
+            deals = self._mt5.history_deals_get(start, end)
+            return None if deals is None else list(deals)
+        if self._mcp_connected:
+            return self.mcp_client.history_deals(start, end) if self.mcp_client is not None else None
+        # Offline fixtures must never masquerade as authoritative risk telemetry.
+        return None
+
     def export(self, symbol: str, output_dir: str | Path, count: int = 5000) -> dict[str, Path]:
         target = Path(output_dir); target.mkdir(parents=True, exist_ok=True)
         result = {}
@@ -88,8 +101,14 @@ class MT5Exporter:
             rows = self.bars(symbol, tf, count)
             path = target / f"{symbol}_{tf}.csv"
             if rows:
+                exported_rows = []
+                for source in rows:
+                    row = dict(source)
+                    if "time" in row:
+                        row["time"] = parse_timestamp(row["time"], allow_epoch=True).isoformat()
+                    exported_rows.append(row)
                 with path.open("w", newline="", encoding="utf-8") as f:
-                    writer = csv.DictWriter(f, fieldnames=list(rows[0])); writer.writeheader(); writer.writerows(rows)
+                    writer = csv.DictWriter(f, fieldnames=list(exported_rows[0])); writer.writeheader(); writer.writerows(exported_rows)
             result[tf] = path
         spec = self.contract(symbol)
         if spec:

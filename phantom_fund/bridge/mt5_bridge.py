@@ -4,6 +4,7 @@ from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 import math
 from ..shield import NY, SAST, active_window
+from ..time_utils import parse_aware_iso8601
 
 class MT5Bridge:
     def __init__(self, *, enabled: bool = False, terminal_path: str | None = None, login: int | None = None,
@@ -15,22 +16,58 @@ class MT5Bridge:
         self.login, self.password, self.server = login, password, server
         self.expected_login, self.expected_server = expected_login, expected_server
         self.expected_account_type = expected_account_type
+        self.profile_live_allowed = expected_account_type != "demo"
         self.allowed_symbols = tuple(allowed_symbols) if allowed_symbols is not None else None
         self.max_risk_per_trade = max_risk_per_trade
         self.max_spread_risk_fraction = max_spread_risk_fraction
         self.clock = lambda: datetime.now(timezone.utc)
         self.mt5 = None
 
+    @classmethod
+    def for_profile(cls, profile, **kwargs):
+        """Bind a connector's account/server/mode checks to one loaded profile."""
+        expected_server = profile.expected_server or profile.server
+        kwargs.update({
+            "expected_login": profile.account_login,
+            "expected_server": expected_server,
+            "expected_account_type": profile.account_type,
+            "allowed_symbols": profile.allowed_symbols,
+            "max_risk_per_trade": profile.max_risk_per_trade,
+        })
+        kwargs.setdefault("server", expected_server)
+        bridge = cls(**kwargs)
+        bridge.profile_live_allowed = profile.mode == "live" and profile.live_trading_enabled is True
+        return bridge
+
     def _account_matches(self, mt5) -> bool:
-        info = mt5.account_info()
-        if info is None or self.expected_login is None or int(info.login) != self.expected_login:
+        try:
+            info = mt5.account_info()
+        except Exception:
             return False
-        if self.expected_server and str(info.server) != self.expected_server:
-            return False
-        if self.expected_account_type == "contest":
-            contest_mode = getattr(mt5, "ACCOUNT_TRADE_MODE_CONTEST", None)
-            if contest_mode is None or int(info.trade_mode) != int(contest_mode):
+        try:
+            if info is None:
                 return False
+            if self.expected_login is None:
+                if self.expected_account_type != "demo":
+                    return False
+            elif int(info.login) != self.expected_login:
+                return False
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return False
+        try:
+            if self.expected_server and str(info.server) != self.expected_server:
+                return False
+            if self.expected_account_type == "contest":
+                contest_mode = getattr(mt5, "ACCOUNT_TRADE_MODE_CONTEST", None)
+                if contest_mode is None or int(info.trade_mode) != int(contest_mode):
+                    return False
+            elif self.expected_account_type == "demo":
+                demo_mode = getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", None)
+                if (self.expected_server != "Deriv-Demo" or demo_mode is None or
+                        int(info.trade_mode) != int(demo_mode)):
+                    return False
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return False
         return True
 
     def connect(self) -> bool:
@@ -50,6 +87,7 @@ class MT5Bridge:
 
     def place_bracket(self, signal: dict, lot_size: float, comment: str = "phantom-fund"):
         if not self.enabled: raise RuntimeError("live MT5 bridge is disabled")
+        if not self.profile_live_allowed: raise PermissionError("account_live_disabled")
         if self.mt5 is None and not self.connect(): raise RuntimeError("live MT5 bridge could not connect")
         if not self._account_matches(self.mt5):
             raise PermissionError("active MT5 account no longer matches the verified contest account")
@@ -69,10 +107,12 @@ class MT5Bridge:
             raise PermissionError("invalid_order_side")
         now = self.clock()
         try:
-            expiry = datetime.fromisoformat(signal.get("expires_at", ""))
+            expiry = parse_aware_iso8601(signal.get("expires_at", ""))
+            created_at = parse_aware_iso8601(signal.get("created_at", ""))
         except (TypeError, ValueError):
             raise PermissionError("signal_expired") from None
-        if expiry.tzinfo is None or expiry <= now or expiry > now + timedelta(minutes=15):
+        if (expiry <= now or created_at > now or expiry <= created_at or
+                expiry - created_at > timedelta(minutes=15)):
             raise PermissionError("signal_expired")
         window = active_window(now)
         if now.astimezone(SAST).weekday() >= 5 or not window or signal.get("window") != window:

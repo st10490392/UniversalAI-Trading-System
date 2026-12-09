@@ -14,6 +14,7 @@ from .backtest_7gates import run_7gates
 from .exporter import MT5Exporter, TIMEFRAMES
 from .model import SetupEdgeModel
 from .replay import replay_exports
+from ..time_utils import parse_aware_iso8601
 
 _MODEL_EXCLUDED = {"candidate", "role", "win", "realized_r", "cost_r", "setup_id", "outcome_at", "setup_at", "parent_candidate"}
 _MODEL_FEATURES = {"score", "atr", "fvg_width", "displacement", "side_long"}
@@ -65,7 +66,7 @@ def _read_labeled_rows(path: Path) -> list[dict]:
             seen.add(identity)
             for key in ("setup_at", "outcome_at"):
                 try:
-                    stamp = datetime.fromisoformat(raw[key].replace("Z", "+00:00"))
+                    stamp = parse_aware_iso8601(raw[key])
                 except (ValueError, TypeError, AttributeError) as exc:
                     raise ValueError(f"invalid {key} at row {line}") from exc
                 if stamp.tzinfo is None or stamp.utcoffset() is None:
@@ -147,7 +148,10 @@ def run_nightly_lab(*, exporter, state_dir: str | Path = "fund_state",
     with temporary_labels.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=replay_fields, extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(replayed)
+        writer.writerows({**row,
+            "setup_at": row["setup_at"].isoformat() if isinstance(row.get("setup_at"), datetime) else row.get("setup_at"),
+            "outcome_at": row["outcome_at"].isoformat() if isinstance(row.get("outcome_at"), datetime) else row.get("outcome_at")}
+            for row in replayed)
     temporary_labels.replace(replay_path)
     label_path = Path(labeled_setups)
     if not label_path.is_file() and replayed:

@@ -1,6 +1,7 @@
 import io
 import json
 import sys
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,7 +16,8 @@ class Response(io.BytesIO):
 
 def test_http_mcp_initializes_auth_discovers_tools_and_fetches_mt5_data():
     observed = []
-    tools = [{"name": "get_bars"}, {"name": "get_symbol_spec"}, {"name": "get_tick"}, {"name": "get_account_info"}]
+    tools = [{"name": "get_bars"}, {"name": "get_symbol_spec"}, {"name": "get_tick"},
+             {"name": "get_account_info"}, {"name": "history_deals_get"}]
 
     def opener(request, timeout):
         body = json.loads(request.data)
@@ -34,7 +36,8 @@ def test_http_mcp_initializes_auth_discovers_tools_and_fetches_mt5_data():
                 "volume_min": .01, "volume_step": .01, "spread": .02}},
             "get_tick": {"bid": 1.0, "ask": 1.02},
             "get_account_info": {"account": {"balance": 5000, "equity": 5010, "daily_pnl": 5,
-                "positions": [], "orders": []}},
+                "account_login": 42, "positions": [], "orders": []}},
+            "history_deals_get": {"deals": [{"type": "buy", "profit": -19, "commission": 0, "swap": 0}]},
         }
         return Response({"jsonrpc": "2.0", "id": body["id"], "result": {"structuredContent": values[name]}})
 
@@ -46,7 +49,16 @@ def test_http_mcp_initializes_auth_discovers_tools_and_fetches_mt5_data():
     assert spec["contract_size"] == 100
     assert client.current_price("EURUSD") == 1.01
     account = client.account_status()
-    assert account["equity"] == 5010 and account["risk_data_complete"] is True
+    assert account["equity"] == 5010
+    assert account["daily_pnl_source"] == "account_summary"
+    assert account["pnl_complete"] is False and account["risk_data_complete"] is False
+    start = datetime(2026, 12, 8, 0, tzinfo=timezone.utc)
+    end = datetime(2026, 12, 8, 20, tzinfo=timezone.utc)
+    assert client.history_deals(start, end)[0]["profit"] == -19
+    history_call = next(body for body, _, _ in observed
+                        if body.get("method") == "tools/call" and
+                        body.get("params", {}).get("name") == "history_deals_get")
+    assert history_call["params"]["arguments"]["from"] == start.isoformat()
     assert all(token == "Bearer secret" for _, token, _ in observed)
     assert observed[1][2] == "session-1"
 

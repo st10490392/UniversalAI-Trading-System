@@ -18,6 +18,7 @@ from typing import Mapping, Sequence
 from ..strategy.lsdf_engine import (
     Candle, atr, detect_setups, equal_level_pools, previous_day_pools,
 )
+from ..time_utils import parse_aware_iso8601
 
 DURATIONS = {"M5": 300, "M15": 900, "H1": 3600, "H4": 14400, "D1": 86400}
 MODEL_FEATURES = frozenset({"score", "atr", "fvg_width", "displacement", "side_long"})
@@ -157,10 +158,7 @@ def replay_exports(exports: Mapping[str, Mapping[str, str | Path]], *, min_score
                 with Path(path).open(newline="", encoding="utf-8") as stream:
                     candles = []
                     for raw in csv.DictReader(stream):
-                        try:
-                            stamp = datetime.fromtimestamp(float(raw["time"]), timezone.utc)
-                        except ValueError:
-                            stamp = datetime.fromisoformat(raw["time"].replace("Z", "+00:00"))
+                        stamp = parse_aware_iso8601(raw["time"]).astimezone(timezone.utc)
                         candle = Candle(stamp, *(float(raw[key]) for key in ("open", "high", "low", "close")))
                         if stamp.tzinfo is None or not all(math.isfinite(x) for x in
                                 (candle.open, candle.high, candle.low, candle.close)):

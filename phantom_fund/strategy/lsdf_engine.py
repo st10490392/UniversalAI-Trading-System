@@ -20,6 +20,8 @@ class Candle:
     volume: float = 0.0
 
     def __post_init__(self):
+        if not isinstance(self.time, datetime) or self.time.tzinfo is None or self.time.utcoffset() is None:
+            raise ValueError("candle timestamp must be timezone-aware")
         if not all(map(lambda x: isinstance(x, (int, float)), (self.open, self.high, self.low, self.close))):
             raise ValueError("OHLC values must be numeric")
         if self.high < max(self.open, self.close, self.low) or self.low > min(self.open, self.close, self.high):

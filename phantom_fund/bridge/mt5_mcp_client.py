@@ -264,7 +264,8 @@ class MT5MCPClient:
             positions = self._mt5.positions_get() or []
             orders = self._mt5.orders_get() or []
             return {"balance": float(info.balance), "equity": float(info.equity), "account_login": int(info.login),
-                    "open_positions": len(positions)+len(orders), "mt5_positions": [p._asdict() for p in positions]}
+                    "open_positions": len(positions)+len(orders), "mt5_positions": [p._asdict() for p in positions],
+                    "daily_pnl_source": "unavailable", "pnl_complete": False, "risk_data_complete": False}
         tool = self._find_tool(("get_account_info", "account_info", "account_status", "get_equity", "account_summary"))
         value = self.call_tool(tool, {})
         value = self._unwrap(value, ("account", "account_info", "data", "result"))
@@ -284,20 +285,6 @@ class MT5MCPClient:
                     daily = next((detail[k] for k in ("daily_pnl", "daily_profit", "today_pnl", "today_profit", "profit", "pnl") if k in detail), None)
                 elif isinstance(detail, (int, float)):
                     daily = detail
-        if daily is None:
-            descriptor = next((x for x in self._tools if any(term in str(x.get("name", "")).lower()
-                               for term in ("deal_history", "trade_history", "history_deals"))), None)
-            if descriptor:
-                from datetime import datetime, timezone
-                end = datetime.now(timezone.utc)
-                start = end.replace(hour=0, minute=0, second=0, microsecond=0)
-                history = self.call_tool(descriptor["name"], {"from": start.isoformat(), "to": end.isoformat(),
-                    "start_time": start.isoformat(), "end_time": end.isoformat(),
-                    "date_from": start.date().isoformat(), "date_to": end.date().isoformat()})
-                history = self._unwrap(history, ("deals", "trades", "history", "data", "result"))
-                if isinstance(history, list):
-                    daily = sum(float(x.get("profit", 0) or 0) + float(x.get("commission", 0) or 0) +
-                                float(x.get("swap", 0) or 0) for x in history if isinstance(x, dict))
         if daily is not None: result["daily_pnl"] = float(daily)
         positions = result.get("positions", result.get("open_positions"))
         orders = result.get("orders", result.get("pending_orders"))
@@ -311,13 +298,33 @@ class MT5MCPClient:
                                for term in ("pending_order", "active_orders", "open_orders", "get_orders", "list_orders"))), None)
             if descriptor:
                 orders = self._unwrap(self.call_tool(descriptor["name"], {}), ("orders", "pending_orders", "data", "result"))
-        result["risk_data_complete"] = daily is not None and positions is not None and orders is not None
+        result["account_data_complete"] = bool(result["equity"] > 0 and result["balance"] > 0 and result.get("account_login"))
+        result["positions_data_complete"] = positions is not None and orders is not None
+        result["daily_pnl_source"] = "account_summary" if daily is not None else "unavailable"
+        result["pnl_complete"] = False
+        result["risk_data_complete"] = (result["account_data_complete"] and
+                                        result["positions_data_complete"] and result["pnl_complete"])
         if positions is None: positions = []
         if orders is None: orders = []
         pcount = len(positions) if isinstance(positions, list) else int(positions or 0)
         ocount = len(orders) if isinstance(orders, list) else int(orders or 0)
         result["open_positions"] = pcount + ocount
         return result
+
+    def history_deals(self, start, end):
+        """Fetch MT5 history_deals_get through the discovered MCP tool for exact bounds."""
+        if self.transport != "http":
+            return None
+        try:
+            tool = self._find_tool(("history_deals_get", "history_deals", "deal_history", "trade_history"))
+        except RuntimeError:
+            return None
+        start_utc, end_utc = start.isoformat(), end.isoformat()
+        value = self.call_tool(tool, {"from": start_utc, "to": end_utc,
+            "start_time": start_utc, "end_time": end_utc,
+            "date_from": start_utc, "date_to": end_utc})
+        value = self._unwrap(value, ("deals", "history", "trades", "data", "result"))
+        return list(value) if isinstance(value, (list, tuple)) else None
 
     def close(self) -> None:
         if self._mt5 is not None:

@@ -8,10 +8,10 @@ import pickle
 import sqlite3
 from contextlib import contextmanager
 from .quant.model import SetupEdgeModel
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from threading import RLock
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping, cast
 from zoneinfo import ZoneInfo
 
 from .quant.model import predict_setup_edge as _default_predict_setup_edge
@@ -19,6 +19,7 @@ from .shield import AccountProfile, AccountRegistry, Shield, SAST, active_window
 from .strategy.lsdf_engine import Setup, pending_invalidated
 from .bridge.scan_provider import MT5ScanProvider
 from .bridge.mt5_bridge import MT5Bridge
+from .time_utils import parse_aware_iso8601
 
 LIVE_TRADING_ENABLED = os.getenv("LIVE_TRADING_ENABLED", "false").strip().lower() == "true"
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -69,7 +70,8 @@ class FundService:
                                          self.profile.account_id: self.profile})
         self.data_provider = data_provider or MT5ScanProvider(baseline_equity=self.profile.balance,
                                                               broker_suffix=os.getenv("MT5_SYMBOL_SUFFIX", ""),
-                                                              allowed_symbols=self.accounts.all_allowed_symbols)
+                                                              allowed_symbols=self.accounts.all_allowed_symbols,
+                                                              broker_timezone=self.profile.broker_timezone)
         self.state_dir = Path(state_dir); self.state_dir.mkdir(parents=True, exist_ok=True)
         self.live_enabled = LIVE_TRADING_ENABLED if live_enabled is None else live_enabled
         self.mt5_bridge, self.calendar_path = mt5_bridge, Path(calendar_path)
@@ -205,12 +207,20 @@ class FundService:
         output = []
         for record in self.data_provider() if records is None else records:
             setup = record.get("setup")
+            setup_at = record.get("setup_at")
+            if setup_at is not None:
+                try:
+                    parse_aware_iso8601(setup_at)
+                except (TypeError, ValueError):
+                    continue
             if (not isinstance(setup, Setup) or not isinstance(setup.score, (int, float)) or
                 not math.isfinite(setup.score) or not 8.0 <= setup.score <= 10.0): continue
             if not profile.allows(setup.symbol): continue
             if live_enabled and record.get("account_login") != profile.account_login:
                 continue
-            if live_enabled and (record.get("equity") is None or record.get("daily_pnl") is None):
+            pnl_source = record.get("daily_pnl_source")
+            pnl_complete = pnl_source == "mt5_history_deals" and record.get("risk_data_complete") is True
+            if live_enabled and (record.get("equity") is None or record.get("daily_pnl") is None or not pnl_complete):
                 continue
             if pending_invalidated(setup, float(record.get("current_price", setup.entry)), session_ended=False): continue
             edge = predict_setup_edge(record.get("features", {}))
@@ -235,6 +245,7 @@ class FundService:
                 tick_size=spec.get("tick_size", 0), tick_value=spec.get("tick_value", 0), volume_min=spec.get("volume_min", 0),
                 volume_step=spec.get("volume_step", 0), open_positions=positions,
                 trades_this_window=max(observed_trades, traded), daily_pnl=daily_pnl,
+                pnl_source=pnl_source, pnl_complete=pnl_complete,
                 equity=equity, peak_equity=peak_equity, events=record.get("events", self._events()),
                 active=True, live_enabled=live_enabled, side=setup.side, symbol=setup.symbol,
                 spread=spec.get("spread"), volume_max=spec.get("volume_max"))
@@ -268,15 +279,17 @@ class FundService:
                     raise PermissionError("signal_execution_disabled")
             if signal.get("account_id", self.profile.account_id) != self.profile.account_id:
                 raise PermissionError("signal_account_mismatch")
+            now = self.clock()
             try:
-                expiry = datetime.fromisoformat(signal.get("expires_at", ""))
+                expiry = parse_aware_iso8601(signal.get("expires_at", ""))
+                created_at = parse_aware_iso8601(signal.get("created_at", ""))
             except (TypeError, ValueError):
                 raise PermissionError("signal_expired") from None
-            if expiry.tzinfo is None or expiry <= self.clock():
+            if (expiry <= now or created_at > now or expiry <= created_at or
+                    expiry - created_at > timedelta(minutes=15)):
                 raise PermissionError("signal_expired")
             if not self.profile.allows(signal.get("symbol", "")):
                 raise PermissionError("symbol_not_allowed_for_account")
-            now = self.clock()
             if active_window(now) != signal["window"]: raise PermissionError("session_window_closed")
             if not math.isfinite(signal["score"]) or not 8 <= signal["score"] <= 10:
                 raise PermissionError("score_below_threshold")
@@ -286,13 +299,16 @@ class FundService:
                 raise PermissionError("active_account_does_not_match_contest_profile")
             setup = record["setup"]
             spec = record.get("contract", {})
-            if self.live_enabled and (record.get("equity") is None or record.get("daily_pnl") is None or
+            pnl_source = record.get("daily_pnl_source")
+            pnl_complete = pnl_source == "mt5_history_deals" and record.get("risk_data_complete") is True
+            if self.live_enabled and (record.get("equity") is None or record.get("daily_pnl") is None or not pnl_complete or
                                       spec.get("spread") is None or spec.get("volume_max") is None):
                 raise PermissionError("live_risk_data_unavailable")
             decision = self.shield.evaluate(now=now, entry=signal["entry"], stop=signal["stop_loss"], take_profit=signal["take_profit"],
                 tick_size=spec.get("tick_size", 0), tick_value=spec.get("tick_value", 0), volume_min=spec.get("volume_min", 0),
                 volume_step=spec.get("volume_step", 0), open_positions=max(self.open_positions if not self.live_enabled else 0, record.get("open_positions", 0)),
                 trades_this_window=max(record.get("trades_this_window", 0), int((now.date().isoformat(), signal["window"]) in self.traded_windows)), daily_pnl=record.get("daily_pnl", 0),
+                pnl_source=pnl_source, pnl_complete=pnl_complete,
                 equity=record.get("equity"), peak_equity=record.get("peak_equity"), events=record.get("events", self._events()), active=True,
                 side=signal["side"], symbol=signal["symbol"], live_enabled=self.live_enabled,
                 spread=spec.get("spread"), volume_max=spec.get("volume_max"))
@@ -328,19 +344,164 @@ class FundService:
         today = datetime.now(SAST).date().isoformat()
         todays = [r for r in rows if str(r.get("executed_at", "")).startswith(today)]
         provider = getattr(self.data_provider, "portfolio_status", None)
-        account = provider() if callable(provider) else {}
+        account: Mapping[str, Any] = cast(Mapping[str, Any], provider() if callable(provider) else {})
+        pnl_source = account.get("daily_pnl_source", "unavailable")
         open_positions = int(account.get("open_positions", self.open_positions))
-        daily_pnl = float(account.get("daily_pnl", sum(float(r.get("pnl", 0) or 0) for r in todays)))
-        equity, peak = account.get("equity"), account.get("peak_equity")
+        expected_login = self.profile.account_login
+        observed_login_raw = account.get("account_login")
+        observed_login = None
+        if isinstance(observed_login_raw, int) and not isinstance(observed_login_raw, bool):
+            observed_login = observed_login_raw
+        elif isinstance(observed_login_raw, float) and math.isfinite(observed_login_raw) and observed_login_raw.is_integer():
+            observed_login = int(observed_login_raw)
+        elif isinstance(observed_login_raw, str) and observed_login_raw.strip().isdigit():
+            observed_login = int(observed_login_raw.strip())
+        account_identity_match = (None if expected_login is None else observed_login == expected_login)
+        broker_start = broker_end = None
+        broker_day_window_invalid = False
+        try:
+            has_broker_start = bool(account.get("broker_day_start"))
+            has_broker_end = bool(account.get("broker_day_end"))
+            if has_broker_start != has_broker_end:
+                broker_day_window_invalid = True
+            elif has_broker_start and has_broker_end:
+                broker_start = parse_aware_iso8601(account["broker_day_start"])
+                broker_end = parse_aware_iso8601(account["broker_day_end"])
+                if (broker_start.utcoffset() is None or broker_end.utcoffset() is None or
+                        broker_start.astimezone(timezone.utc) >= broker_end.astimezone(timezone.utc)):
+                    broker_start = broker_end = None
+                    broker_day_window_invalid = True
+            elif self.profile.broker_timezone:
+                zone = ZoneInfo(self.profile.broker_timezone)
+                current_time = self.clock()
+                if current_time.tzinfo is None or current_time.utcoffset() is None:
+                    raise ValueError("timezone-aware clock required")
+                now_utc = current_time.astimezone(timezone.utc)
+                broker_now = now_utc.astimezone(zone)
+                broker_start = datetime.combine(broker_now.date(), time.min, zone).astimezone(timezone.utc)
+                broker_end = now_utc
+                if broker_start >= broker_end:
+                    broker_start = broker_end = None
+                    broker_day_window_invalid = True
+            elif pnl_source == "mt5_history_deals":
+                broker_day_window_invalid = True
+        except (KeyError, TypeError, ValueError, OSError):
+            broker_start = broker_end = None
+            broker_day_window_invalid = True
+        broker_day_rows = []
+        csv_timestamp_invalid = False
+        for row in rows:
+            if row.get("pnl") in (None, ""):
+                continue
+            # Entry time is not the realization date; require an explicit close/PnL time.
+            realized_at = row.get("pnl_at") or row.get("closed_at", "")
+            if not realized_at or broker_start is None or broker_end is None:
+                csv_timestamp_invalid = True
+                continue
+            try:
+                stamp = parse_aware_iso8601(realized_at)
+                if broker_start <= stamp.astimezone(timezone.utc) < broker_end:
+                    broker_day_rows.append(row)
+            except (TypeError, ValueError):
+                csv_timestamp_invalid = True
+        raw_daily_pnl = account.get("daily_pnl")
+        try:
+            daily_pnl = float(raw_daily_pnl) if raw_daily_pnl is not None and math.isfinite(float(raw_daily_pnl)) else None
+        except (TypeError, ValueError, OverflowError):
+            daily_pnl = None
+        csv_values = []
+        csv_invalid = False
+        for row in broker_day_rows:
+            raw = row.get("pnl")
+            if raw in (None, ""):
+                continue
+            try:
+                value = float(raw)
+                if not math.isfinite(value):
+                    csv_invalid = True
+                else:
+                    csv_values.append(value)
+            except (TypeError, ValueError, OverflowError):
+                csv_invalid = True
+        csv_realized = sum(csv_values) if csv_values and not csv_invalid else None
+        if csv_realized is not None and not math.isfinite(csv_realized):
+            csv_invalid = True
+            csv_realized = None
+        broker_realized = account.get("daily_realized_pnl")
+        try:
+            broker_realized = (float(broker_realized) if broker_realized is not None and
+                               math.isfinite(float(broker_realized)) else None)
+        except (TypeError, ValueError, OverflowError):
+            broker_realized = None
+        if broker_day_window_invalid:
+            daily_pnl = None
+            broker_realized = None
+        broker_only_realized = (broker_realized - csv_realized
+                                if broker_realized is not None and csv_realized is not None else None)
+        broker_daily_pnl = daily_pnl
+        floating_pnl = (broker_daily_pnl - broker_realized
+                        if broker_daily_pnl is not None and broker_realized is not None else None)
+        if floating_pnl is not None and not math.isfinite(floating_pnl):
+            floating_pnl = None
+        effective_realized_pnl = broker_realized
+        csv_pnl_adjusted = False
+        csv_reconciliation_invalid = bool(csv_invalid or csv_timestamp_invalid or broker_day_window_invalid)
+        if csv_realized is not None and (broker_realized is None or floating_pnl is None):
+            csv_reconciliation_invalid = True
+        if csv_reconciliation_invalid:
+            daily_pnl = None
+        elif csv_realized is not None and broker_realized is not None and floating_pnl is not None:
+            # Either ledger may mirror the other. Reconcile realized components
+            # conservatively, then add floating P&L exactly once.
+            effective_realized_pnl = min(broker_realized, csv_realized)
+            csv_pnl_adjusted = csv_realized < broker_realized
+            daily_pnl = effective_realized_pnl + floating_pnl
+            if not math.isfinite(daily_pnl):
+                daily_pnl = None
+                csv_reconciliation_invalid = True
+        identity_valid = account_identity_match is not False
+        if not identity_valid:
+            daily_pnl = broker_daily_pnl = broker_realized = effective_realized_pnl = floating_pnl = None
+            broker_only_realized = None
+            open_positions = None
+            account_equity = account_balance = peak = None
+            position_rows = []
+        else:
+            account_equity, account_balance = account.get("equity"), account.get("balance")
+            peak = account.get("peak_equity")
+            position_rows = account.get("mt5_positions", [])
+        pnl_complete = bool(pnl_source == "mt5_history_deals" and daily_pnl is not None and
+                            not csv_reconciliation_invalid and identity_valid and
+                            account.get("risk_data_complete", broker_daily_pnl is not None))
+        risk_data_complete = bool(pnl_complete and
+                                  account.get("risk_data_complete", broker_daily_pnl is not None))
         drawdown_reference = float(peak) if peak is not None else self.profile.balance
-        drawdown = max(0.0, drawdown_reference-float(equity)) if equity is not None else 0.0
+        drawdown = max(0.0, drawdown_reference-float(account_equity)) if account_equity is not None else None
         daily_limit = self.profile.daily_loss_limit if self.profile.daily_loss_limit is not None else self.profile.balance*self.profile.daily_loss_fraction
         drawdown_limit = self.profile.max_drawdown_loss if self.profile.max_drawdown_loss is not None else self.profile.balance*self.profile.max_drawdown_fraction
+                              if identity_valid else None)
+        daily_remaining = max(0.0, daily_limit + daily_pnl) if daily_pnl is not None else None
         return {"account_id": self.profile.account_id, "open_positions": open_positions, "daily_pnl": daily_pnl,
+                "broker_daily_pnl": broker_daily_pnl, "daily_realized_pnl": broker_realized,
+                "effective_realized_pnl": effective_realized_pnl, "floating_pnl": floating_pnl,
+                "daily_pnl_source": pnl_source, "pnl_complete": pnl_complete,
+                "effective_daily_pnl_source": ("unavailable_trades_csv_reconciliation"
+                    if csv_reconciliation_invalid or not identity_valid else
+                    "conservative_min_realized_mt5_and_trades_csv_plus_floating" if csv_realized is not None else
+                    pnl_source),
+                "trades_csv_realized_pnl": csv_realized, "trades_csv_pnl_rows": len(csv_values),
+                "trades_csv_invalid_pnl": csv_invalid, "trades_csv_timestamp_invalid": csv_timestamp_invalid,
+                "csv_pnl_conservative_adjustment": csv_pnl_adjusted,
+                "broker_only_realized_pnl": broker_only_realized,
+                "trades_csv_broker_day_rows": len(broker_day_rows),
+                "trades_csv_reconciliation_window_available": broker_start is not None and broker_end is not None,
+                "broker_day_window_invalid": broker_day_window_invalid,
+                "risk_data_complete": risk_data_complete,
                 "account_login_expected": self.profile.account_login,
-                "account_login": account.get("account_login"), "currency": self.profile.currency,
-                "balance": account.get("balance"), "equity": equity,
-                "mt5_positions": account.get("mt5_positions", []),
+                "account_login": observed_login_raw, "account_identity_match": account_identity_match,
+                "currency": self.profile.currency,
+                "balance": account_balance, "equity": account_equity,
+                "mt5_positions": position_rows,
                 "allowed_symbols": list(self.profile.allowed_symbols),
                 "account_active": self.profile.active, "account_mode": self.profile.mode,
                 "live_trading_enabled": self.live_enabled,
@@ -352,8 +513,10 @@ class FundService:
                                   "max_drawdown_loss": drawdown_limit,
                                   "max_positions": self.profile.max_positions,
                                   "max_trades_per_window": self.profile.max_trades_per_window},
-                "daily_loss_remaining": max(0.0, daily_limit + daily_pnl),
-                "drawdown": drawdown, "kill_switch": drawdown >= drawdown_limit or daily_pnl <= -daily_limit,
+                "daily_loss_remaining": daily_remaining,
+                "drawdown": drawdown,
+                "kill_switch": (not risk_data_complete or drawdown is None or drawdown >= drawdown_limit or
+                                daily_remaining is None or daily_remaining <= 0),
                 "recent_trades": todays[-20:]}
 
     def log_session_review(self, notes: str) -> dict:
@@ -369,7 +532,8 @@ def _live_profile() -> AccountProfile | None:
     profile = AccountProfile.from_toml(ACCOUNTS_FILE, account_id)
     if (account_id != "headway_contest" or profile.account_login != 201145482 or
             profile.account_type != "contest" or profile.server != "Headway-Real" or
-            profile.currency != "USD" or profile.balance != 60.31 or profile.leverage != 500):
+            profile.currency != "USD" or profile.balance != 60.31 or profile.leverage != 500 or
+            profile.broker_timezone != "Etc/GMT-2"):
         raise RuntimeError("live trading requires the verified Headway contest profile for account 201145482")
     return profile
 
@@ -379,7 +543,7 @@ mt5_bridge = MT5Bridge(enabled=LIVE_TRADING_ENABLED, terminal_path=os.getenv("MT
                        login=int(os.environ["MT5_LOGIN"]) if os.getenv("MT5_LOGIN") else None,
                        password=os.getenv("MT5_PASSWORD"), server=os.getenv("MT5_SERVER"),
                        expected_login=LIVE_PROFILE.account_login if LIVE_PROFILE else None,
-                       expected_server=LIVE_PROFILE.server if LIVE_PROFILE else None,
+                       expected_server=(LIVE_PROFILE.expected_server or LIVE_PROFILE.server) if LIVE_PROFILE else None,
                        expected_account_type=LIVE_PROFILE.account_type if LIVE_PROFILE else None,
                        allowed_symbols=LIVE_PROFILE.allowed_symbols if LIVE_PROFILE else None,
                        max_risk_per_trade=LIVE_PROFILE.max_risk_per_trade if LIVE_PROFILE else None)
