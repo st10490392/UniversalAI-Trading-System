@@ -687,7 +687,10 @@ def test_combined_hub_mount_broadcasts_mcp_scan_in_the_same_process(monkeypatch,
     setup = Setup("NAS100", "M5", "long", "PDL", 1, 3, 99.5, 100.5, 100, 99, 102, 1, 9)
     row = {"setup": setup, "contract": {"tick_size": .01, "tick_value": 1,
            "volume_min": .01, "volume_step": .01}}
-    shared = FundService(data_provider=lambda: [row], state_dir=tmp_path, live_enabled=False)
+    # This in-process transport test controls the session window explicitly; isolate it
+    # from the production economic-calendar blackout so the result is deterministic.
+    shared = FundService(data_provider=lambda: [row], state_dir=tmp_path, live_enabled=False,
+                         calendar_path=tmp_path / "empty-calendar.toml")
     monkeypatch.setattr(hub_api, "service", shared)
     monkeypatch.setattr(mcp_server, "service", shared)
     monkeypatch.setattr(mcp_server, "active_window", lambda _: "london")
