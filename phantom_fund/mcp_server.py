@@ -479,8 +479,11 @@ class FundService:
         drawdown = max(0.0, drawdown_reference-float(account_equity)) if account_equity is not None else None
         daily_limit = self.profile.daily_loss_limit if self.profile.daily_loss_limit is not None else self.profile.balance*self.profile.daily_loss_fraction
         drawdown_limit = self.profile.max_drawdown_loss if self.profile.max_drawdown_loss is not None else self.profile.balance*self.profile.max_drawdown_fraction
+        operator_remaining = (self.shield.operator_floor_remaining(datetime.now(timezone.utc), account_equity)
                               if identity_valid else None)
         daily_remaining = max(0.0, daily_limit + daily_pnl) if daily_pnl is not None else None
+        if operator_remaining is not None and daily_remaining is not None:
+            daily_remaining = min(daily_remaining, operator_remaining)
         return {"account_id": self.profile.account_id, "open_positions": open_positions, "daily_pnl": daily_pnl,
                 "broker_daily_pnl": broker_daily_pnl, "daily_realized_pnl": broker_realized,
                 "effective_realized_pnl": effective_realized_pnl, "floating_pnl": floating_pnl,
@@ -514,6 +517,7 @@ class FundService:
                                   "max_positions": self.profile.max_positions,
                                   "max_trades_per_window": self.profile.max_trades_per_window},
                 "daily_loss_remaining": daily_remaining,
+                "operator_equity_floor_remaining": operator_remaining,
                 "drawdown": drawdown,
                 "kill_switch": (not risk_data_complete or drawdown is None or drawdown >= drawdown_limit or
                                 daily_remaining is None or daily_remaining <= 0),

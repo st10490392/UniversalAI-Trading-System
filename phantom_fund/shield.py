@@ -36,6 +36,8 @@ class AccountProfile:
     max_drawdown_fraction: float = 0.05
     max_risk_per_trade: float | None = None
     daily_loss_limit: float | None = None
+    operator_equity_floor_date: str | None = None
+    operator_equity_floor: float | None = None
     broker_timezone: str | None = None
     strategy_ids: tuple[str, ...] = ()
     max_drawdown_loss: float | None = None
@@ -206,6 +208,22 @@ class Shield:
     def __init__(self, profile: AccountProfile | None = None):
         self.profile = profile or AccountProfile()
 
+    def operator_floor_remaining(self, now: datetime, equity: float | None) -> float | None:
+        p = self.profile
+        if p.operator_equity_floor_date is None and p.operator_equity_floor is None:
+            return None
+        try:
+            floor_date = date.fromisoformat(p.operator_equity_floor_date)
+            floor = Decimal(str(p.operator_equity_floor))
+            if not floor.is_finite() or floor <= 0:
+                raise ValueError
+        except (TypeError, ValueError, ArithmeticError):
+            return 0.0
+        if now.astimezone(SAST).date() != floor_date:
+            return None
+        if equity is None or not isinstance(equity, (int, float)) or not math.isfinite(equity) or equity <= 0:
+            return 0.0
+        return float(max(Decimal('0'), Decimal(str(equity)) - floor))
 
     def evaluate(self, *, now: datetime, entry: float, stop: float, take_profit: float,
                  tick_size: float, tick_value: float, volume_min: float, volume_step: float,
@@ -265,7 +283,9 @@ class Shield:
         drawdown_remaining = drawdown_limit - max(0.0, drawdown_reference - current_equity)
         if drawdown_remaining <= 0:
             return RiskDecision(False, "drawdown_kill_switch")
+        operator_remaining = self.operator_floor_remaining(now, equity)
         if operator_remaining is not None and operator_remaining <= 0:
+            return RiskDecision(False, "operator_daily_equity_unavailable" if equity is None else "operator_daily_equity_floor")
         if news_blocked(now, events):
             return RiskDecision(False, "high_impact_news_blackout")
         risk = abs(entry - stop)
@@ -278,6 +298,7 @@ class Shield:
             return RiskDecision(False, "invalid_short_bracket")
         risk_budget = min(daily_limit + daily_pnl, drawdown_remaining)
         if operator_remaining is not None:
+            risk_budget = min(risk_budget, operator_remaining)
         if p.max_risk_per_trade is not None:
             risk_budget = min(risk_budget, p.max_risk_per_trade)
         lot = lot_size_for_risk(min(p.balance, current_equity), p.risk_fraction, entry, stop, tick_size, tick_value,
